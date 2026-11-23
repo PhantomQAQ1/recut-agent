@@ -13,16 +13,16 @@ import CharacterPicker from './components/CharacterPicker.vue'
 import { ApiError, api } from './api/client'
 import { useAuth } from './composables/useAuth'
 import { useHistory } from './composables/useHistory'
-import { anchorTokens, mergeAnchors } from './lib/consistency'
+import { anchorTokens, checkDrift, mergeAnchors, structuredAnchors } from './lib/consistency'
 import { downloadBlob, downloadText, safeFilename, toCsv, toMarkdown } from './lib/export'
-import type { Shot, ShotPlan } from './lib/types'
+import type { PromptLint, Shot, ShotPlan } from './lib/types'
 import {
   useAssets,
   type Character,
   type TagCategory,
   type Tone,
 } from './composables/useAssets'
-import { ArrowDownToLine, ArrowRight, Check, ChevronDown, Clapperboard, Film, Layers3, LoaderCircle, LockKeyhole, Package, Plus, ScanLine, SlidersHorizontal, Sparkles, Upload, WandSparkles, X } from 'lucide-vue-next'
+import { ArrowDownToLine, ArrowRight, Check, ChevronDown, Clapperboard, Film, Layers3, LoaderCircle, LockKeyhole, Package, Plus, ScanLine, ShieldCheck, SlidersHorizontal, Sparkles, Upload, WandSparkles, X } from 'lucide-vue-next'
 
 const models = ['即梦 Jimeng', '可灵 Kling', 'Runway Gen-3']
 const model = ref(models[0])
@@ -67,6 +67,27 @@ const anchorStats = computed(() =>
     return { text, hits, total: shots.value.length }
   }),
 )
+/** G1：项目级结构化锚点，生成/计划/展开/微调都带上它。 */
+const projectCharacterAnchors = computed(() =>
+  structuredAnchors(assetCharacters.value, projectCharacterIds.value),
+)
+/** G1 / R1：跨镜头人物突变提示——前一镜还有、这一镜丢了的固定外观。 */
+const driftIssues = computed(() => checkDrift(shots.value, assetCharacters.value))
+/** 左栏锚点卡要展示的「token ← 来源标签」。 */
+const anchorSources = computed(() => {
+  const rows: { token: string; label: string; lock: string }[] = []
+  const seen = new Set<string>()
+  for (const character of assetCharacters.value) {
+    if (!projectCharacterIds.value.includes(character.id)) continue
+    for (const source of character.anchor?.sources ?? []) {
+      const key = `${source.token}|${source.label}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      rows.push({ token: source.token, label: source.label, lock: source.lock_level })
+    }
+  }
+  return rows
+})
 const loading = ref(false)
 const toast = ref('')
 const selectedFile = ref<File | null>(null)
@@ -94,12 +115,15 @@ async function generate() {
       idea: idea.value,
       style: style.value,
       anchors: projectAnchors.value,
+      character_anchors: projectCharacterAnchors.value,
       model: model.value,
     })
     if (!data.plan?.shots?.length) throw new Error('模型没有返回镜头计划')
     plan.value = data.plan
     expandedShots.value = {}
     expandProgress.value = {}
+    // G2：另两家平台版在后台补，不阻塞计划展示；失败也不打断用户
+    void fillPlatforms(data.plan)
     const demo = data.plan.narrative?.startsWith('【演示数据')
     notify(
       demo
@@ -118,8 +142,102 @@ async function generate() {
     loading.value = false
   }
 }
-function acceptFile(file?: File) { if (!file) return; selectedFile.value = file; notify(`已选择素材：${file.name}`) }
-function onFileChange(event: Event) { acceptFile((event.target as HTMLInputElement).files?.[0]) }
+const PLATFORM_KEYS = ['jimeng', 'kling', 'runway'] as const
+/**
+ * G2：后台补齐另外两家平台的提示词。
+ *
+ * 计划阶段 a3 只产出当前平台的一版；这里异步补齐剩余平台，失败静默——
+ * 页签保持"未生成"即可，绝不打断主流程。
+ */
+async function fillPlatforms(target: ShotPlan) {
+  const planned = target.shots
+    .map((item) => item.agent_shot)
+    .filter((item): item is Shot => Boolean(item))
+  if (!planned.length) return
+
+  const have = new Set<string>()
+  planned.forEach((shot) => Object.keys(shot.platform_prompts ?? {}).forEach((key) => have.add(key)))
+  const wanted = PLATFORM_KEYS.filter((key) => !have.has(key))
+  if (!wanted.length) return
+
+  try {
+    const data = await api.post<{
+      variants?: { shot_id: number; platform_prompts: Record<string, string>; source?: string }[]
+    }>('/api/v1/storyboard/platforms', {
+      shots: planned,
+      platforms: wanted,
+      style: style.value,
+      anchors: projectAnchors.value,
+      character_anchors: projectCharacterAnchors.value,
+    })
+    for (const variant of data.variants ?? []) {
+      // 计划里的卡片和已经展开的卡片是两份数据，都要更新
+      for (const item of target.shots) {
+        if (item.agent_shot && item.agent_shot.id === variant.shot_id) {
+          item.agent_shot.platform_prompts = {
+            ...(item.agent_shot.platform_prompts ?? {}),
+            ...variant.platform_prompts,
+          }
+        }
+      }
+      // 只合并到「同一版标准提示词」产出的镜头，避免写进上一轮生成的旧卡片
+      const live = shots.value.find(
+        (shot) => shot.id === variant.shot_id && shot.platform_source === variant.source,
+      )
+      if (live) {
+        live.platform_prompts = {
+          ...(live.platform_prompts ?? {}),
+          ...variant.platform_prompts,
+        }
+      }
+    }
+  } catch {
+    /* 后台补齐失败不影响主流程 */
+  }
+}
+
+// ---- G3：提示词结构体检 ---------------------------------------------------
+const lintByShot = ref<Record<number, PromptLint>>({})
+const lintLabels = ref<Record<string, string>>({})
+const lintSummary = ref({ total: 0, missing_any: 0, over_limit: 0 })
+let lintTimer: number | undefined
+
+/** 体检是纯规则计算，便宜；但按键时每字一请求没必要，统一防抖。 */
+function scheduleLint() {
+  window.clearTimeout(lintTimer)
+  lintTimer = window.setTimeout(() => void refreshLint(), 900)
+}
+
+async function refreshLint() {
+  if (!shots.value.length || !isAuthenticated.value) {
+    lintByShot.value = {}
+    lintSummary.value = { total: 0, missing_any: 0, over_limit: 0 }
+    return
+  }
+  try {
+    const data = await api.post<{
+      shots: (PromptLint & { shot_id: number })[]
+      summary: { total: number; missing_any: number; over_limit: number }
+      labels: Record<string, string>
+    }>('/api/v1/storyboard/lint', {
+      shots: shots.value,
+      anchors: projectAnchors.value,
+      character_anchors: projectCharacterAnchors.value,
+      platform: model.value,
+    })
+    const map: Record<number, PromptLint> = {}
+    for (const item of data.shots ?? []) map[item.shot_id] = item
+    lintByShot.value = map
+    lintLabels.value = data.labels ?? {}
+    lintSummary.value = data.summary ?? { total: 0, missing_any: 0, over_limit: 0 }
+  } catch {
+    /* 体检失败不影响编辑 */
+  }
+}
+
+watch(shots, scheduleLint, { deep: true })
+
+function acceptFile(file?: File) { if (!file) return; selectedFile.value = file; notify(`已选择素材：${file.name}`) }function onFileChange(event: Event) { acceptFile((event.target as HTMLInputElement).files?.[0]) }
 function onDrop(event: DragEvent) { acceptFile(event.dataTransfer?.files?.[0]) }
 async function reverse() {
   if (loading.value || !isAuthenticated.value) return
@@ -152,6 +270,13 @@ async function refineShot(payload: { shot: Shot; instruction: string }) {
       model: model.value,
       // F1：把该镜绑定的角色锚点并入本次微调请求
       anchors: mergeAnchors(projectAnchors.value, payload.shot, assetCharacters.value),
+      // G1：结构化锚点让后端按锁级区分"固定外观不能改 / 可变状态可以改"
+      character_anchors: structuredAnchors(
+        assetCharacters.value,
+        payload.shot.character_ids?.length
+          ? payload.shot.character_ids
+          : projectCharacterIds.value,
+      ),
     })
     refineCandidate.value = {
       before: { ...payload.shot },
@@ -421,6 +546,10 @@ async function confirmPlan(mode: 'replace' | 'append' = 'replace') {
             idea: idea.value,
             style: style.value,
             anchors: projectAnchors.value,
+            character_anchors: projectCharacterAnchors.value,
+            // G1：展开阶段还没有这一镜的绑定，沿用项目级角色；
+            // 后端据此做镜头级过滤，避免混入未出场角色。
+            character_ids: projectCharacterIds.value,
             model: model.value,
             plan: current,
             index: item.index,
@@ -1014,7 +1143,7 @@ onBeforeUnmount(() => {
         <div class="mode-switch"><button :class="{ active: mode === 'forward' }" @click="mode = 'forward'"><Sparkles :size="14" />正向生成</button><button :class="{ active: mode === 'reverse' }" @click="mode = 'reverse'"><ScanLine :size="14" />逆向拆解</button></div>
         <template v-if="mode === 'forward'"><div class="field-label"><span>剧情梗概</span><span class="muted" :class="{ 'idea-warn': ideaWarn }">{{ idea.length }} 字 · 建议 20-500</span></div><textarea v-model="idea" class="idea-input" rows="5" placeholder="写下这个故事：人物、场景、冲突、结局……例如：黄昏时分，天命人走进一座被遗忘的戏台，台上空无一人，锣鼓却自己响了起来。"></textarea><div class="field-label style-heading"><span>二创风格</span><span class="muted">选择一种叙事基调</span></div><div class="style-grid"><button v-for="item in styles" :key="item" :class="{ chosen: style === item }" @click="style = item">{{ item }}</button></div></template>
         <template v-else><div class="field-label"><span>参考素材</span><span class="muted">5–15 秒为佳</span></div><input ref="fileInput" class="hidden-file" type="file" accept="video/*,image/*" @change="onFileChange" /><div class="upload-box" role="button" tabindex="0" @click="fileInput?.click()" @keydown.enter="fileInput?.click()" @dragover.prevent @drop.prevent="onDrop"><Upload :size="21" /><b>拖拽视频或漫画切片至此</b><span>支持 MP4、MOV、PNG、JPG</span><template v-if="selectedFile"><strong>{{ selectedFile.name }}</strong><span>{{ formatSize(selectedFile.size) }}</span></template></div><button class="generate-btn mt-4" :disabled="loading" @click="reverse"><LoaderCircle v-if="loading" class="spin" :size="16" /><ScanLine v-else :size="16" />{{ loading ? '正在解析视听语言…' : '一键解析视听语言' }}<ArrowRight :size="15" /></button></template>
-        <section class="anchor-card"><div class="anchor-head"><span class="anchor-symbol"><LockKeyhole :size="15" /></span><div><b>角色一致性锚点</b><small>CHARACTER ANCHORS</small></div><button class="mini-add" title="添加项目补充词" @click="addExtra"><Plus :size="15" /></button></div><p class="anchor-label">项目角色 <span class="muted">锚点由角色资产派生</span></p><div class="anchor-tags"><button v-for="character in assetCharacters" :key="character.id" class="anchor-char" :class="{ chosen: projectCharacterIds.includes(character.id) }" @click="toggleProjectCharacter(character.id)">{{ character.name }}</button><span v-if="!assetCharacters.length" class="anchor-note">右侧资产库还没有角色</span></div><template v-if="anchorStats.length"><p class="anchor-label">锚点命中</p><ul class="anchor-stats"><li v-for="stat in anchorStats" :key="stat.text" :class="{ miss: stat.hits < stat.total }"><span class="anchor-text">{{ stat.text }}</span><span class="anchor-hit">{{ stat.hits }}/{{ stat.total }}</span></li></ul></template><template v-if="extras.length"><p class="anchor-label">项目补充词</p><div class="anchor-tags"><button v-for="extra in extras" :key="extra" class="anchor-tag" @click="removeExtra(extra)">{{ extra }} <X :size="10" /></button></div></template><p class="anchor-note">生成 / 展开 / 微调都会注入；缺失只在卡片上提示，不自动改写</p></section><button class="generate-btn" :disabled="loading || ideaEmpty" :title="ideaEmpty ? '先写一句剧情梗概' : ''" @click="generate"><WandSparkles :size="16" />生成分镜脚本<ArrowRight :size="15" /></button><div class="sidebar-footer">AI 创作引擎已就绪 <span>v1.2.0</span></div>
+        <section class="anchor-card"><div class="anchor-head"><span class="anchor-symbol"><LockKeyhole :size="15" /></span><div><b>角色一致性锚点</b><small>CHARACTER ANCHORS</small></div><button class="mini-add" title="添加项目补充词" @click="addExtra"><Plus :size="15" /></button></div><p class="anchor-label">项目角色 <span class="muted">锚点由角色资产派生</span></p><div class="anchor-tags"><button v-for="character in assetCharacters" :key="character.id" class="anchor-char" :class="{ chosen: projectCharacterIds.includes(character.id) }" @click="toggleProjectCharacter(character.id)">{{ character.name }}</button><span v-if="!assetCharacters.length" class="anchor-note">右侧资产库还没有角色</span></div><template v-if="anchorSources.length"><p class="anchor-label">锚点来源 <span class="muted">标签 → token</span></p><ul class="anchor-sources"><li v-for="row in anchorSources" :key="`${row.token}|${row.label}`" :title="`${row.label} → ${row.token}`"><span class="src-lock" :class="row.lock">{{ row.lock === 'immutable' ? '固' : row.lock === 'identity' ? '身' : row.lock === 'mutable' ? '变' : '风' }}</span><span class="src-label">{{ row.label }}</span><span class="src-token">{{ row.token }}</span></li></ul></template><template v-if="anchorStats.length"><p class="anchor-label">锚点命中</p><ul class="anchor-stats"><li v-for="stat in anchorStats" :key="stat.text" :class="{ miss: stat.hits < stat.total }"><span class="anchor-text">{{ stat.text }}</span><span class="anchor-hit">{{ stat.hits }}/{{ stat.total }}</span></li></ul></template><template v-if="driftIssues.length"><p class="anchor-label">人物突变提示 <span class="muted">{{ driftIssues.length }} 处</span></p><ul class="drift-list"><li v-for="issue in driftIssues" :key="`${issue.characterId}-${issue.shotId}`"><b>{{ issue.name }}</b>：第 {{ issue.shotId }} 镜丢了「{{ issue.missing.join(', ') }}」（上一镜还在）</li></ul></template><template v-if="extras.length"><p class="anchor-label">项目补充词</p><div class="anchor-tags"><button v-for="extra in extras" :key="extra" class="anchor-tag" @click="removeExtra(extra)">{{ extra }} <X :size="10" /></button></div></template><p class="anchor-note">生成 / 展开 / 微调都会注入；缺失只在卡片上提示，不自动改写</p><p v-if="lintSummary.total" class="lint-summary" :class="{ warn: lintSummary.missing_any > 0 }"><ShieldCheck :size="11" />结构完整 {{ lintSummary.total - lintSummary.missing_any }}/{{ lintSummary.total }}<span v-if="lintSummary.over_limit">· {{ lintSummary.over_limit }} 镜超长</span></p></section><button class="generate-btn" :disabled="loading || ideaEmpty" :title="ideaEmpty ? '先写一句剧情梗概' : ''" @click="generate"><WandSparkles :size="16" />生成分镜脚本<ArrowRight :size="15" /></button><div class="sidebar-footer">AI 创作引擎已就绪 <span>v1.2.0</span></div>
       </aside>
       <main class="canvas"><div class="canvas-top"><div><div class="breadcrumb">项目 <span>/</span> {{ project }}</div><div class="canvas-title"><h1>故事板</h1><span class="shot-count">{{ shots.length }} SHOTS</span></div></div><div class="collab-pill"><span></span>人机协同 · 等待你的灵感</div></div>
         <div class="board-toolbar"><div class="toolbar-label"><Film :size="14" /><span>镜头序列</span><span class="toolbar-divider"></span><span class="subtle">{{ modelHint }}</span></div><div class="view-switch"><button :class="{ selected: viewMode === 'grid' }" @click="viewMode = 'grid'"><Layers3 :size="13" />卡片</button><button :class="{ selected: viewMode === 'list' }" @click="viewMode = 'list'"><span>☷</span>列表</button></div></div>
@@ -1022,13 +1151,13 @@ onBeforeUnmount(() => {
         <template v-else>
   <PlanPanel v-if="plan" :plan="plan" :busy="expanding" :progress="expandProgress" :existing-shots="shots.length" @confirm="confirmPlan" @cancel="cancelPlan" @update="updatePlan" />
   <template v-else>
-    <ShotBoard :shots="shots" :model="model" :anchors="projectAnchors" :view-mode="viewMode" :refining-id="refiningId" :characters="assetCharacters" @copy="copyPrompt" @refine="refineShot" @upload="requestUpload" @remove-reference="removeReference" @remove="removeShot" @bind="openBinding" @inject-missing="injectMissing" @move="moveShot" @add="addShot" />
+    <ShotBoard :shots="shots" :model="model" :anchors="projectAnchors" :view-mode="viewMode" :refining-id="refiningId" :characters="assetCharacters" :lint-map="lintByShot" :lint-labels="lintLabels" @copy="copyPrompt" @copied="notify" @refine="refineShot" @upload="requestUpload" @remove-reference="removeReference" @remove="removeShot" @bind="openBinding" @inject-missing="injectMissing" @move="moveShot" @add="addShot" />
     <StoryboardStrip :shots="shots" :active-index="activeShotIndex" @select="scrollToShot" />
   </template>
 </template>
 <footer class="canvas-footer"><span>{{ saveLabel }}</span><button v-if="saveState === 'conflict'" class="conflict-reload" type="button" @click="reloadProject">加载最新版本</button><span v-else>所有更改均已同步 <Check :size="12" /></span></footer>
       </main>
-    </div><AssetCenter v-if="assetCenterOpen" @close="assetCenterOpen = false" @create="openEditor(null)" @edit="openEditor" @remove="removeCharacter" /><CharacterPicker v-if="bindingShot" :characters="assetCharacters" :selected="bindingShot.character_ids ?? []" :prompt="`${bindingShot.prompt}\n${bindingShot.runwayPrompt}`" @apply="applyBinding" @close="bindingShot = null" /><CharacterEditor v-if="editorOpen" :character="editingCharacter" :tags="assetTags" :saving="savingCharacter" :error="editorError" :create-tag="createTagFromEditor" @close="closeEditor" @save="saveCharacter" /><RefineDialog v-if="refineCandidate" :before="refineCandidate.before" :after="refineCandidate.after" :instruction="refineCandidate.instruction" @apply="applyRefine" @cancel="cancelRefine" /><ExportDialog v-if="exportOpen" :shots="shots" :project-name="project" :model="model" :busy="exporting" @close="exportOpen = false" @export="runExport" /><input ref="referenceInput" class="hidden-file" type="file" accept="image/png,image/jpeg,image/webp" @change="onReferenceSelected" /><LoginDialog v-if="!user && !bootstrapping" /><Transition><div v-if="toast" class="toast"><span><Check :size="14" /></span>{{ toast }}</div></Transition>
+    </div><AssetCenter v-if="assetCenterOpen" @close="assetCenterOpen = false" @create="openEditor(null)" @edit="openEditor" @remove="removeCharacter" /><CharacterPicker v-if="bindingShot" :characters="assetCharacters" :selected="bindingShot.character_ids ?? []" :prompt="`${bindingShot.prompt}\n${bindingShot.runwayPrompt}`" @apply="applyBinding" @close="bindingShot = null" /><CharacterEditor v-if="editorOpen" :character="editingCharacter" :tags="assetTags" :saving="savingCharacter" :error="editorError" :create-tag="createTagFromEditor" @close="closeEditor" @save="saveCharacter" /><RefineDialog v-if="refineCandidate" :before="refineCandidate.before" :after="refineCandidate.after" :instruction="refineCandidate.instruction" @apply="applyRefine" @cancel="cancelRefine" /><ExportDialog v-if="exportOpen" :shots="shots" :project-name="project" :model="model" :busy="exporting" :lint-summary="lintSummary" @close="exportOpen = false" @export="runExport" /><input ref="referenceInput" class="hidden-file" type="file" accept="image/png,image/jpeg,image/webp" @change="onReferenceSelected" /><LoginDialog v-if="!user && !bootstrapping" /><Transition><div v-if="toast" class="toast"><span><Check :size="14" /></span>{{ toast }}</div></Transition>
   </div>
 </template>
 
@@ -1094,6 +1223,10 @@ onBeforeUnmount(() => {
 .tag-chip{position:relative;display:inline-flex;align-items:center;gap:3px;cursor:pointer}
 .tag-chip.active{border-color:#f59e0b;color:#fbbf24;box-shadow:0 0 0 2px #f59e0b2e}
 .chip-count{font-style:normal;opacity:.5;font-size:7px}
+.chip-lock{font-style:normal;margin-left:4px;padding:1px 3px;border:1px solid #7f5f18;border-radius:3px;color:#fbbf24;font-size:7px;opacity:.9}
+.tag-chip.locked{border-color:#4a3f26}
+.tag-chip.no-token{border-color:#6b3a1f}
+.tag-chip.no-token::after{content:'!';margin-left:3px;color:#e8a46a;font-size:8px}
 .chip-actions{display:none;gap:2px;margin-left:2px}
 .tag-chip:hover .chip-actions{display:inline-flex}
 .sheet-gate{position:fixed;inset:0;z-index:65;display:grid;place-items:center;padding:24px;background:#020617cc;backdrop-filter:blur(6px)}
@@ -1199,6 +1332,13 @@ onBeforeUnmount(() => {
 .shot-move:hover:not(:disabled){border-color:#f59e0b88;color:#fbbf24}
 .shot-move:disabled{opacity:.3;cursor:not-allowed}
 .shot-bindings{display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin:0 0 8px}
+.shot-locked{display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin:0 0 8px}
+.shot-locked .locked-title{display:flex;align-items:center;gap:3px;color:#8fa0b8;font-size:8px}
+.shot-locked .locked-title svg{color:#fbbf24}
+.shot-locked .locked-pill{padding:2px 5px;border:1px solid #3c4a60;border-radius:4px;background:#0d1522;color:#9fb0c6;font:8px 'DM Mono'}
+.shot-locked .locked-pill.miss{border-color:#7f5f18;background:#1b1409;color:#fbbf24}
+.shot-drift{display:flex;align-items:center;gap:5px;margin:0 0 8px;padding:5px 6px;border:1px solid #6b3a1f;border-radius:5px;background:#1b1009;color:#e8a46a;font-size:9px;line-height:1.5}
+.shot-drift svg{flex:none;color:#fbbf24}
 .binding-chip{display:inline-flex;align-items:center;gap:3px;padding:3px 7px;border:1px solid #2b3a52;border-radius:999px;background:#0d1626;color:#9fb0c8;font-size:9px}
 .binding-chip.missing{border-color:#7f5f18;background:#2a1f0a;color:#fbbf24}
 .binding-add,.binding-inject{display:inline-flex;align-items:center;gap:4px;padding:3px 7px;border:1px dashed #33415a;border-radius:999px;background:transparent;color:#7b8798;font-size:9px}
@@ -1226,6 +1366,17 @@ onBeforeUnmount(() => {
 .anchor-stats li .anchor-hit{padding:1px 5px;border:1px solid #263246;border-radius:4px;color:#7b8798;font-size:8px}
 .anchor-stats li.miss .anchor-text{color:#fbbf24}
 .anchor-stats li.miss .anchor-hit{border-color:#7f5f18;color:#fbbf24}
+.anchor-sources{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:3px}
+.anchor-sources li{display:flex;align-items:center;gap:6px;font-size:9px;color:#8fa0b8}
+.anchor-sources .src-lock{flex:none;width:14px;height:14px;display:grid;place-items:center;border:1px solid #263246;border-radius:3px;font-size:8px;color:#7b8798}
+.anchor-sources .src-lock.immutable{border-color:#7f5f18;color:#fbbf24}
+.anchor-sources .src-lock.identity{border-color:#3f5a7a;color:#8ab6ed}
+.anchor-sources .src-lock.mutable{border-color:#4a3a6b;color:#bd9af2}
+.anchor-sources .src-label{flex:none;max-width:70px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.anchor-sources .src-token{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:'DM Mono',monospace;color:#6f7d91}
+.drift-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}
+.drift-list li{padding:5px 6px;border:1px solid #6b3a1f;border-radius:5px;background:#1b1009;color:#e8a46a;font-size:9px;line-height:1.5}
+.drift-list li b{color:#fbbf24}
 .anchor-status{display:flex;flex-wrap:wrap;gap:3px;align-items:center;min-width:0}
 .anchor-pill{display:inline-flex;align-items:center;gap:2px;padding:2px 6px;border:1px solid #263246;border-radius:999px;background:#0b1220;color:#8fa0b8;font:8px 'DM Mono',monospace}
 .anchor-pill.miss{border-color:#7f5f18;background:#2a1f0a;color:#fbbf24}
@@ -1261,4 +1412,20 @@ onBeforeUnmount(() => {
 .plan-mode button{padding:5px 9px;border:0;border-radius:5px;background:transparent;color:#8190a5;font-size:9px}
 .plan-mode button.chosen{background:#1a2434;color:#fbbf24}
 .plan-mode button:disabled{opacity:.5}
+.prompt-tabs{display:flex;align-items:center;gap:4px;padding:6px 12px 0}
+.prompt-tab{padding:2px 8px;border:1px solid #263246;border-radius:999px;background:#0b1220;color:#7b8798;font-size:9px;cursor:pointer}
+.prompt-tab:hover{border-color:#f59e0b66;color:#cbd5e1}
+.prompt-tab.active{border-color:#f59e0b;background:#2a1f0a;color:#fbbf24}
+.prompt-stale{margin-left:auto;color:#e8a46a;font-size:8px}
+.prompt-tabs{display:flex;align-items:center;gap:4px;padding:6px 12px 0}
+.prompt-tab{padding:2px 8px;border:1px solid #263246;border-radius:999px;background:#0b1220;color:#7b8798;font-size:9px;cursor:pointer}
+.prompt-tab:hover{border-color:#f59e0b66;color:#cbd5e1}
+.prompt-tab.active{border-color:#f59e0b;background:#2a1f0a;color:#fbbf24}
+.prompt-stale{margin-left:auto;color:#e8a46a;font-size:8px}
+.lint-badge{margin-left:6px;padding:1px 5px;border:1px solid #7f5f18;border-radius:4px;background:#2a1f0a;color:#fbbf24;font-size:8px;font-weight:400}
+.lint-badge.ok{border-color:#1f4d3a;background:#0d201a;color:#6fca9a}
+.lint-summary{display:flex;align-items:center;gap:4px;margin:10px 0 0;font-size:9px;color:#7f8ea3}
+.lint-summary.warn{color:#e8a46a}
+.scene-placeholder{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;color:#a9b7c9aa;font-size:9px;letter-spacing:1px}
+.export-lint{display:flex;align-items:center;gap:5px;margin:8px 0 0;padding:6px 8px;border:1px solid #6b3a1f;border-radius:5px;background:#1b1009;color:#e8a46a;font-size:9px}
 </style>

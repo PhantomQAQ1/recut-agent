@@ -28,6 +28,9 @@ import deps
 import exports
 import forward_adapter
 import media
+import anchor_kit
+import prompt_builder
+import prompt_lint
 import projects
 import repositories
 import reverse_mcp
@@ -54,7 +57,14 @@ from schemas import (
     ExpandShotResponse,
     GenerateRequest,
     GenerateResponse,
+    LintRequest,
+    LintResponse,
+    LintShotResult,
+    LintSummary,
     PlanResponse,
+    PlatformFillRequest,
+    PlatformFillResponse,
+    PlatformVariant,
     RefineRequest,
     RefineResponse,
 )
@@ -317,17 +327,125 @@ async def plan_storyboard(
 async def expand_storyboard_shot(
     payload: ExpandShotRequest, user=Depends(require_user)
 ) -> ExpandShotResponse:
-    """B4 阶段二：把计划中的某一镜展开成完整分镜（前端并发调用）。"""
+    """B4 阶段二：把计划中的某一镜展开成完整分镜（前端并发调用）。
+
+    计划里的 `agent_shot` 是「计划阶段就带回来的卡片」，它的 prompt 来自
+    Agent 的 video 字段（只写动作与运镜）。旧项目里存下来的更是只有一句话，
+    所以这里统一过一遍 `prompt_builder.apply`：半成品重新拼装，完整文案只补锚点。
+    """
     try:
         selected = next((item for item in payload.plan.shots if item.index == payload.index), None)
+        anchors = anchor_kit.anchor_tokens(
+            anchor_kit.resolve(
+                payload.character_anchors, payload.anchors, payload.character_ids
+            )
+        )
         if selected and selected.agent_shot:
             shot = selected.agent_shot.model_copy(update={"id": selected.index, "duration": selected.duration, "scale": selected.scale, "lens": selected.lens, "move": selected.move})
+            shot = prompt_builder.apply(
+                shot, anchors=anchors, style=payload.style, platform=payload.model
+            )
         else:
             shot = await storyboard.expand_shot(payload)
+            shot = prompt_builder.apply(
+                shot, anchors=anchors, style=payload.style, platform=payload.model
+            )
     except AppError as exc:
         logger.warning("展开第 %s 镜失败（user=%s）：%s", payload.index, user.id, exc)
         raise _http_error(exc) from exc
     return ExpandShotResponse(shot=shot)
+
+
+@app.post("/api/v1/storyboard/platforms", response_model=PlatformFillResponse)
+async def fill_platform_prompts(
+    payload: PlatformFillRequest, user=Depends(require_user)
+) -> PlatformFillResponse:
+    """G2：后台把当前平台以外的平台版补齐（前端异步调用，失败不阻断）。
+
+    输入是已经拼好的标准提示词，不是原始卡片——前端手里只有成品文案。
+    每家平台的输出都会再补一遍固定外观锚点并按该平台上限裁剪。
+    """
+    from forward_agent.agent import SUPPORTED_PLATFORMS
+
+    wanted = [item for item in payload.platforms if item in SUPPORTED_PLATFORMS]
+    if not wanted:
+        return PlatformFillResponse(warning="没有需要补的平台")
+    if not settings.llm_ready:
+        return PlatformFillResponse(warning="未配置模型，平台版未生成")
+
+    items = [
+        {
+            "index": index,
+            "duration": int(shot.duration[:2] or 4),
+            "shot_size": shot.scale,
+            "camera_move": shot.move,
+            "subject": shot.title,
+            "action": shot.description,
+            "prompt": shot.prompt,
+        }
+        for index, shot in enumerate(payload.shots, start=1)
+    ]
+
+    try:
+        result = await forward_adapter.build_agent().adapt_platforms(items, wanted)
+    except Exception as exc:  # 后台补失败只记日志，绝不影响主流程
+        logger.warning("平台版补齐失败（user=%s）：%s", user.id, exc)
+        return PlatformFillResponse(warning=f"平台版生成失败：{exc}")
+
+    variants: list[PlatformVariant] = []
+    for index, shot in enumerate(payload.shots, start=1):
+        raw = result.get(index) or {}
+        if not raw:
+            continue
+        tokens = anchor_kit.anchor_tokens(
+            anchor_kit.resolve(
+                payload.character_anchors, payload.anchors, shot.character_ids
+            )
+        )
+        finished = {
+            key: prompt_builder.finish_variant(
+                text, anchors=tokens, platform=key
+            )
+            for key, text in raw.items()
+        }
+        finished = {key: text for key, text in finished.items() if text}
+        if finished:
+            variants.append(
+                PlatformVariant(
+                    shot_id=shot.id,
+                    platform_prompts=finished,
+                    source=shot.prompt,
+                )
+            )
+
+    logger.info(
+        "平台版补齐完成：user=%s, %d 镜, 平台=%s", user.id, len(variants), wanted
+    )
+    return PlatformFillResponse(variants=variants)
+
+
+@app.post("/api/v1/storyboard/lint", response_model=LintResponse)
+async def lint_storyboard(
+    payload: LintRequest, user=Depends(require_user)
+) -> LintResponse:
+    """G3：结构体检——告诉前端每张卡缺哪一段。
+
+    纯规则计算，不调用模型，所以前端可以在每次保存后顺手跑一次。
+    """
+    results = []
+    for shot in payload.shots:
+        tokens = anchor_kit.anchor_tokens(
+            anchor_kit.resolve(
+                payload.character_anchors, payload.anchors, shot.character_ids
+            )
+        )
+        results.append(prompt_lint.lint_shot(shot, anchors=tokens, platform=payload.platform))
+
+    return LintResponse(
+        shots=[LintShotResult(**item) for item in results],
+        summary=LintSummary(**prompt_lint.summarize(results)),
+        labels=prompt_lint.SEGMENT_LABELS,
+    )
 
 
 @app.post("/api/v1/storyboard/refine", response_model=RefineResponse)

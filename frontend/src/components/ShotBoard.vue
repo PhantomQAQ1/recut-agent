@@ -1,8 +1,9 @@
 <script setup lang="ts">
 /** 卡片墙容器：网格/列表切换、空态、新增镜头、重排与角色绑定。 */
+import { computed } from 'vue'
 import { Plus } from 'lucide-vue-next'
-import { checkBindings } from '../lib/consistency'
-import type { BindingChip, CharacterLike, Shot } from '../lib/types'
+import { checkBindings, checkDrift, immutableTokens } from '../lib/consistency'
+import type { BindingChip, CharacterLike, PromptLint, Shot } from '../lib/types'
 import ShotCard from './ShotCard.vue'
 
 const props = defineProps<{
@@ -12,10 +13,13 @@ const props = defineProps<{
   viewMode: 'grid' | 'list'
   refiningId?: number | null
   characters?: CharacterLike[]
+  lintMap?: Record<number, PromptLint>
+  lintLabels?: Record<string, string>
 }>()
 
 const emit = defineEmits<{
   copy: [shot: Shot]
+  copied: [message: string]
   refine: [payload: { shot: Shot; instruction: string }]
   upload: [shot: Shot]
   removeReference: [shot: Shot]
@@ -38,6 +42,33 @@ function chipsFor(shot: Shot): BindingChip[] {
     }
   })
 }
+
+/** 本镜将注入的固定外观 token：绑定角色的 immutable 锚点去重汇总。 */
+function lockedFor(shot: Shot): string[] {
+  const characters = props.characters ?? []
+  const ids = new Set(shot.character_ids ?? [])
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const character of characters) {
+    if (!ids.has(character.id)) continue
+    for (const token of immutableTokens(character)) {
+      const key = token.replace(/\s+/g, '').toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      result.push(token)
+    }
+  }
+  return result
+}
+
+// 漂移是跨镜头判定，整板算一次再按镜头分发，避免每张卡重复遍历。
+const driftByShot = computed(() => {
+  const map = new Map<number, string[]>()
+  for (const issue of checkDrift(props.shots, props.characters ?? [])) {
+    map.set(issue.shotId, [...(map.get(issue.shotId) ?? []), ...issue.missing])
+  }
+  return map
+})
 </script>
 
 <template>
@@ -51,9 +82,14 @@ function chipsFor(shot: Shot): BindingChip[] {
       :anchors="props.anchors"
       :refining="props.refiningId === shot.id"
       :bindings="chipsFor(shot)"
+      :locked-tokens="lockedFor(shot)"
+      :drift-tokens="driftByShot.get(shot.id) ?? []"
+      :lint="props.lintMap?.[shot.id] ?? null"
+      :lint-labels="props.lintLabels"
       :can-move-up="index > 0"
       :can-move-down="index < props.shots.length - 1"
       @copy="emit('copy', $event)"
+      @copied="emit('copied', $event)"
       @refine="emit('refine', $event)"
       @upload="emit('upload', $event)"
       @remove-reference="emit('removeReference', $event)"

@@ -10,6 +10,8 @@ import { api } from '../api/client'
 
 export type TagCategory = 'character' | 'emotion' | 'palette' | 'lighting' | 'appearance'
 export type Tone = 'amber' | 'violet' | 'rose' | 'indigo' | 'neutral'
+/** G1 锁定级别：决定标签以什么强度进人物锚点。 */
+export type LockLevel = 'immutable' | 'identity' | 'mutable' | 'style'
 
 export type AssetTag = {
   id: number
@@ -17,6 +19,28 @@ export type AssetTag = {
   category: TagCategory
   tone: Tone
   usage_count: number
+  /** 英文提示词 token；空串表示这个标签只做筛选，不进提示词。 */
+  prompt_token: string
+  lock_level: LockLevel
+  anchor_enabled: boolean
+}
+
+/** 一个锚点 token 的来源，用于在界面上回答"这个词是哪来的"。 */
+export type AnchorTokenSource = {
+  token: string
+  label: string
+  lock_level: LockLevel
+  tag_id: number | null
+}
+
+/** 后端 anchor_kit 编译好的人物锚点。前端只展示，不自己拼 token。 */
+export type CharacterAnchor = {
+  character_id: number
+  name: string
+  immutable: string[]
+  identity: string[]
+  mutable: string[]
+  sources: AnchorTokenSource[]
 }
 
 export type Character = {
@@ -31,6 +55,7 @@ export type Character = {
   tags: AssetTag[]
   created_at: string
   updated_at: string
+  anchor?: CharacterAnchor | null
 }
 
 export type CharacterPayload = {
@@ -59,6 +84,22 @@ export const CATEGORY_LABELS: Record<TagCategory, string> = {
 }
 
 export const TONE_OPTIONS: Tone[] = ['amber', 'violet', 'rose', 'indigo', 'neutral']
+
+export const LOCK_LABELS: Record<LockLevel, string> = {
+  immutable: '不可变',
+  identity: '身份',
+  mutable: '可变',
+  style: '风格',
+}
+
+/** 新建标签时按分组给默认锁级，与后端 presets.DEFAULT_LOCK_BY_CATEGORY 一致。 */
+export const DEFAULT_LOCK_BY_CATEGORY: Record<TagCategory, LockLevel> = {
+  character: 'identity',
+  appearance: 'immutable',
+  emotion: 'mutable',
+  palette: 'style',
+  lighting: 'style',
+}
 
 const characters = ref<Character[]>([])
 const tags = ref<AssetTag[]>([])
@@ -143,6 +184,9 @@ async function createTag(payload: {
   name: string
   category: TagCategory
   tone: Tone
+  prompt_token?: string
+  lock_level?: LockLevel
+  anchor_enabled?: boolean
 }): Promise<{ tag: AssetTag; created: boolean }> {
   const result = await api.post<AssetTag & { created: boolean }>('/api/v1/tags', payload)
   await refresh()
@@ -151,7 +195,14 @@ async function createTag(payload: {
 
 async function updateTag(
   id: number,
-  payload: { name?: string; category?: TagCategory; tone?: Tone },
+  payload: {
+    name?: string
+    category?: TagCategory
+    tone?: Tone
+    prompt_token?: string
+    lock_level?: LockLevel
+    anchor_enabled?: boolean
+  },
 ): Promise<AssetTag> {
   const updated = await api.patch<AssetTag>(`/api/v1/tags/${id}`, payload)
   await refresh()

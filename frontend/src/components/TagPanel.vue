@@ -4,6 +4,7 @@ import { Plus, Tags } from 'lucide-vue-next'
 import {
   CATEGORY_LABELS,
   CATEGORY_ORDER,
+  LOCK_LABELS,
   type AssetTag,
   type TagCategory,
 } from '../composables/useAssets'
@@ -16,6 +17,7 @@ const props = defineProps<{
 defineEmits<{
   select: [tagId: number]
   rename: [tag: AssetTag]
+  anchor: [tag: AssetTag]
   remove: [tag: AssetTag]
   create: [category: TagCategory]
 }>()
@@ -29,6 +31,21 @@ const groups = computed(() =>
 )
 
 const pad = (value: number) => String(value).padStart(2, '0')
+
+/** 标签在锚点里的状态：会注入 / 缺 token / 只做筛选。 */
+function anchorHint(tag: AssetTag): string {
+  if (tag.lock_level === 'style') return '风格标签，不进人物锚点'
+  if (!tag.prompt_token.trim()) return '缺英文 token，暂不会进提示词'
+  return `${LOCK_LABELS[tag.lock_level]} · 注入「${tag.prompt_token}」`
+}
+
+function injects(tag: AssetTag): boolean {
+  return tag.anchor_enabled && tag.lock_level !== 'style' && Boolean(tag.prompt_token.trim())
+}
+
+function needsToken(tag: AssetTag): boolean {
+  return tag.lock_level !== 'style' && !tag.prompt_token.trim()
+}
 </script>
 
 <template>
@@ -59,14 +76,18 @@ const pad = (value: number) => String(value).padStart(2, '0')
           v-for="tag in group.items"
           :key="tag.id"
           class="tag-chip"
-          :class="[`t-${tag.tone}`, { active: selected === tag.id }]"
+          :class="[`t-${tag.tone}`, { active: selected === tag.id, locked: injects(tag), 'no-token': needsToken(tag) }]"
           role="button"
           tabindex="0"
+          :title="anchorHint(tag)"
           @click="$emit('select', tag.id)"
           @keydown.enter="$emit('select', tag.id)"
         >
-          {{ tag.name }}<em class="chip-count">{{ tag.usage_count }}</em>
+          {{ tag.name }}<em v-if="injects(tag)" class="chip-lock">{{ LOCK_LABELS[tag.lock_level] }}</em><em class="chip-count">{{ tag.usage_count }}</em>
           <span class="chip-actions">
+            <button type="button" :aria-label="`设置 ${tag.name} 的锚点`" @click.stop="$emit('anchor', tag)">
+              ⚑
+            </button>
             <button type="button" :aria-label="`重命名 ${tag.name}`" @click.stop="$emit('rename', tag)">
               ✎
             </button>

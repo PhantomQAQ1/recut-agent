@@ -8,7 +8,15 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { Aperture, AudioLines, ArrowRight, LoaderCircle, Plus, Search, Tags, X } from 'lucide-vue-next'
 import { ApiError } from '../api/client'
-import { useAssets, type AssetTag, type Character, type TagCategory } from '../composables/useAssets'
+import {
+  DEFAULT_LOCK_BY_CATEGORY,
+  LOCK_LABELS,
+  useAssets,
+  type AssetTag,
+  type Character,
+  type LockLevel,
+  type TagCategory,
+} from '../composables/useAssets'
 import CharacterCard from './CharacterCard.vue'
 import TagPanel from './TagPanel.vue'
 
@@ -71,8 +79,21 @@ async function detachTag(payload: { characterId: number; tagId: number }) {
 async function createTagInCategory(category: TagCategory) {
   const name = window.prompt('新标签名')
   if (!name?.trim()) return
+  const lock = DEFAULT_LOCK_BY_CATEGORY[category]
+  // 英文 token 是锚点能否真正进提示词的前提，所以建标签时就问。
+  const token = window.prompt(
+    `「${name.trim()}」的英文提示词 token（留空=只做筛选，不进提示词）\n当前锁定级别：${LOCK_LABELS[lock]}`,
+    '',
+  )
+  if (token === null) return
   try {
-    const result = await createTag({ name: name.trim(), category, tone: 'neutral' })
+    const result = await createTag({
+      name: name.trim(),
+      category,
+      tone: 'neutral',
+      prompt_token: token.trim(),
+      lock_level: lock,
+    })
     if (!result.created) window.alert(`标签「${result.tag.name}」已存在，已复用`)
   } catch (exception) {
     window.alert(exception instanceof Error ? exception.message : '新建标签失败')
@@ -86,6 +107,28 @@ async function renameTag(tag: AssetTag) {
     await updateTag(tag.id, { name: name.trim() })
   } catch (exception) {
     window.alert(exception instanceof Error ? exception.message : '重命名失败')
+  }
+}
+
+/** 编辑标签的锚点设置：英文 token + 锁定级别。 */
+async function editTagAnchor(tag: AssetTag) {
+  const token = window.prompt(
+    `「${tag.name}」的英文提示词 token（留空=不进提示词）`,
+    tag.prompt_token,
+  )
+  if (token === null) return
+  const levels: LockLevel[] = ['immutable', 'identity', 'mutable', 'style']
+  const picked = window.prompt(
+    `锁定级别：\n1 不可变（每镜必须出现，防人物突变）\n2 身份\n3 可变（随剧情变化）\n4 风格（不进人物锚点）`,
+    String(levels.indexOf(tag.lock_level) + 1 || 4),
+  )
+  if (picked === null) return
+  const index = Number.parseInt(picked.trim(), 10) - 1
+  const lock = levels[index] ?? tag.lock_level
+  try {
+    await updateTag(tag.id, { prompt_token: token.trim(), lock_level: lock })
+  } catch (exception) {
+    window.alert(exception instanceof Error ? exception.message : '保存锚点设置失败')
   }
 }
 
@@ -212,6 +255,7 @@ onBeforeUnmount(() => {
             :selected="selectedTagId"
             @select="toggleTagFilter"
             @rename="renameTag"
+            @anchor="editTagAnchor"
             @remove="removeTag"
             @create="createTagInCategory"
           />

@@ -9,6 +9,8 @@ from typing import Any
 
 from forward_agent import ForwardAgent, LLMError, Platform
 from forward_agent.provider import OpenAICompatProvider
+import anchor_kit
+import prompt_builder
 from config import settings
 from llm import extract_json_object
 from errors import UpstreamError
@@ -111,6 +113,11 @@ def _build_agent() -> ForwardAgent:
     )
 
 
+def build_agent() -> ForwardAgent:
+    """对外暴露的构造函数：平台版补齐要复用同一套 Provider 与降级逻辑。"""
+    return _build_agent()
+
+
 async def agent_plan(request: GenerateRequest) -> tuple[ShotPlan, bool]:
     """生成镜头计划，并把每镜的完整卡片一并带回来。
 
@@ -126,13 +133,29 @@ async def agent_plan(request: GenerateRequest) -> tuple[ShotPlan, bool]:
     }[request.model]
 
     brief = request.idea
-    if request.anchors:
-        brief += "\n角色一致性锚点：" + "、".join(request.anchors)
+    anchor_block = anchor_kit.render_for_prompt(
+        request.character_anchors, request.anchors
+    )
+    if anchor_block:
+        brief += "\n" + anchor_block
+
+    # 固定外观 token：拼装成品提示词时由代码写入，不依赖模型"记得写"。
+    anchor_tokens = anchor_kit.anchor_tokens(
+        anchor_kit.resolve(request.character_anchors, request.anchors)
+    )
 
     try:
         result = await agent.generate(brief, style=request.style, platform=platform)
         planned: list[PlannedShot] = []
         for index, card in enumerate(result.cards[:8], start=1):
+            # 卡片的 video 提示词只写动作与运镜（a2 的约定），不能直接当成品；
+            # 首帧描述提供场景与光影，两者合起来才是这一镜的画面内容。
+            content_zh = "，".join(
+                filter(None, [card.prompts.first_frame.zh, card.prompts.video.zh])
+            )
+            content_en = ", ".join(
+                filter(None, [card.prompts.first_frame.en, card.prompts.video.en])
+            )
             raw = {
                 "duration": str(card.duration),
                 "scale": card.shot_size,
@@ -151,10 +174,41 @@ async def agent_plan(request: GenerateRequest) -> tuple[ShotPlan, bool]:
                         ],
                     )
                 ),
-                "prompt": card.prompts.video.zh or card.prompts.first_frame.zh,
-                "runwayPrompt": card.prompts.video.en or card.prompts.first_frame.en,
+                "prompt": content_zh,
+                "runwayPrompt": content_en,
             }
             shot = Shot(**normalize_shot(raw, index - 1))
+            composed = prompt_builder.compose(
+                size=shot.scale,
+                lens=shot.lens,
+                move=shot.move,
+                content_zh=content_zh,
+                content_en=content_en,
+                anchors=anchor_tokens,
+                style=request.style,
+                platform=platform.value,
+            )
+            shot = shot.model_copy(
+                update={"prompt": composed.zh, "runwayPrompt": composed.en}
+            )
+            # a3 已经产出了当前平台的「平台版」，之前一直被丢掉。收下它，
+            # 另外两家由前端在后台调 /storyboard/platforms 补齐。
+            platform_prompt = str(
+                card.platform_variants.get(platform.value, "") or ""
+            ).strip()
+            variants: dict[str, str] = {}
+            if platform_prompt:
+                finished = prompt_builder.finish_variant(
+                    platform_prompt, anchors=anchor_tokens, platform=platform.value
+                )
+                if finished:
+                    variants[platform.value] = finished
+            shot = shot.model_copy(
+                update={
+                    "platform_prompts": variants,
+                    "platform_source": composed.zh,
+                }
+            )
             planned.append(
                 PlannedShot(
                     index=index,

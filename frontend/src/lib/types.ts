@@ -19,6 +19,48 @@ export type Shot = {
   reference_image_id?: number | null
   /** F1：绑定的角色资产 id；老数据没有这个字段。 */
   character_ids?: number[]
+  /** G2：三家平台版提示词（jimeng / kling / runway），只读副本。 */
+  platform_prompts?: Record<string, string>
+  /** G2：生成平台版时用的标准提示词，用来判断是否过期。 */
+  platform_source?: string
+}
+
+/** G3：结构体检结果（后端 prompt_lint）。 */
+export type PromptLint = {
+  missing: string[]
+  chars: number
+  limit: number
+  over_limit: boolean
+}
+
+/** 平台 key → 界面名。与后端 prompt_builder.PLATFORM_PROFILES 对齐。 */
+export const PLATFORM_LABELS: Record<string, string> = {
+  jimeng: '即梦',
+  kling: '可灵',
+  runway: 'Runway',
+}
+
+export const PLATFORM_KEYS = ['jimeng', 'kling', 'runway'] as const
+
+/** G1 锚点锁定级别，与后端 presets.TAG_LOCK_LEVELS 一致。 */
+export type LockLevel = 'immutable' | 'identity' | 'mutable' | 'style'
+
+/** 一个锚点 token 的来源，界面上用来显示"这个词来自哪个标签"。 */
+export type AnchorTokenSource = {
+  token: string
+  label: string
+  lock_level: LockLevel
+  tag_id: number | null
+}
+
+/** 后端 anchor_kit 编译好的人物锚点。 */
+export type CharacterAnchor = {
+  character_id: number
+  name: string
+  immutable: string[]
+  identity: string[]
+  mutable: string[]
+  sources: AnchorTokenSource[]
 }
 
 /** 绑定与一致性检查只关心这几个字段。 */
@@ -26,6 +68,8 @@ export type CharacterLike = {
   id: number
   name: string
   prompt_anchor: string
+  /** 后端编译结果；老接口或老数据可能没有，前端有本地兜底。 */
+  anchor?: CharacterAnchor | null
 }
 
 /** 卡片上渲染的角色绑定标签。 */
@@ -69,6 +113,8 @@ export type PlannedShot = {
   lens: string
   move: string
   purpose: string
+  /** 计划阶段就带回来的完整卡片；展开时后端直接复用它。 */
+  agent_shot?: Shot | null
 }
 
 export type ShotPlan = {

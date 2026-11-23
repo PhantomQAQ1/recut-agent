@@ -11,8 +11,10 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
+import anchor_kit
 import assets_repo as repo
 import deps
+import presets
 
 router = APIRouter(
     prefix="/api/v1",
@@ -22,6 +24,18 @@ router = APIRouter(
 
 Tone = Literal["amber", "violet", "rose", "indigo", "neutral"]
 Category = Literal["character", "emotion", "palette", "lighting", "appearance"]
+LockLevel = Literal["immutable", "identity", "mutable", "style"]
+
+
+def _with_anchor(character: repo.Character) -> dict[str, Any]:
+    """给角色出参挂上编译后的锚点。
+
+    编译逻辑放在 API 层而不是 `Character.public()`：`anchor_kit` 依赖
+    `assets_repo`，反向引用会形成循环导入。
+    """
+    payload = character.public()
+    payload["anchor"] = anchor_kit.compile_character(character).public()
+    return payload
 
 
 # --------------------------------------------------------------------------- #
@@ -35,12 +49,34 @@ class TagOut(BaseModel):
     category: str
     tone: str
     usage_count: int = 0
+    # G1：中文 name 给人看，prompt_token 给模型用。
+    prompt_token: str = ""
+    lock_level: str = "style"
+    anchor_enabled: bool = True
 
 
 class TagCreatedOut(TagOut):
     """创建标签的返回：`created=false` 表示重名复用，前端据此提示用户。"""
 
     created: bool
+
+
+class TokenSourceOut(BaseModel):
+    """一个锚点 token 的来源，前端用来显示"这个词来自哪个标签"。"""
+
+    token: str
+    label: str
+    lock_level: str
+    tag_id: int | None = None
+
+
+class CharacterAnchorOut(BaseModel):
+    character_id: int
+    name: str
+    immutable: list[str] = Field(default_factory=list)
+    identity: list[str] = Field(default_factory=list)
+    mutable: list[str] = Field(default_factory=list)
+    sources: list[TokenSourceOut] = Field(default_factory=list)
 
 
 class CharacterOut(BaseModel):
@@ -55,6 +91,8 @@ class CharacterOut(BaseModel):
     tags: list[TagOut]
     created_at: str
     updated_at: str
+    # G1：后端编译好的锚点，前端不再自己拼 token。
+    anchor: CharacterAnchorOut | None = None
 
 
 class CharacterCreate(BaseModel):
@@ -90,19 +128,26 @@ class TagCreate(BaseModel):
     name: str = Field(min_length=1, max_length=24)
     category: Category
     tone: Tone = "neutral"
+    prompt_token: str = Field(default="", max_length=120)
+    # 留空时按分组给默认锁级，前端不必每次都选。
+    lock_level: LockLevel | None = None
+    anchor_enabled: bool = True
 
 
 class TagUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=24)
     category: Category | None = None
     tone: Tone | None = None
+    prompt_token: str | None = Field(default=None, max_length=120)
+    lock_level: LockLevel | None = None
+    anchor_enabled: bool | None = None
 
 
 def _character(user_id: int, character_id: int) -> dict[str, Any]:
     character = repo.get_character(user_id, character_id)
     if character is None:
         raise HTTPException(status_code=404, detail="角色不存在")
-    return character.public()
+    return _with_anchor(character)
 
 
 def _tag(user_id: int, tag_id: int) -> dict[str, Any]:
@@ -126,7 +171,7 @@ def list_characters(
 ) -> list[dict[str, Any]]:
     repo.ensure_seeded(user.id)
     characters = repo.list_characters(user.id, query=q, tag_id=tag_id, category=category)
-    return [character.public() for character in characters]
+    return [_with_anchor(character) for character in characters]
 
 
 @router.post("/characters", response_model=CharacterOut, status_code=201)
@@ -140,7 +185,7 @@ def create_character(payload: CharacterCreate, user=Depends(deps.require_user)):
         tone=payload.tone,
         tag_ids=payload.tag_ids,
     )
-    return character.public()
+    return _with_anchor(character)
 
 
 @router.get("/characters/{character_id}", response_model=CharacterOut)
@@ -164,7 +209,7 @@ def update_character(
     )
     if updated is None:
         raise HTTPException(status_code=404, detail="角色不存在")
-    return updated.public()
+    return _with_anchor(updated)
 
 
 @router.delete("/characters/{character_id}", status_code=204)
@@ -192,7 +237,7 @@ def patch_character_tags(
         updated = repo.get_character(user.id, character_id)
         if updated is None:
             raise HTTPException(status_code=404, detail="角色不存在")
-    return updated.public()
+    return _with_anchor(updated)
 
 
 @router.put("/characters/{character_id}/tags", response_model=CharacterOut)
@@ -203,7 +248,7 @@ def replace_character_tags(
     updated = repo.replace_character_tags(
         user.id, character_id, payload.tag_ids, expected_version=payload.expected_version
     )
-    return updated.public()
+    return _with_anchor(updated)
 
 
 # --------------------------------------------------------------------------- #
@@ -223,7 +268,13 @@ def list_tags(
 def create_tag(payload: TagCreate, response: Response, user=Depends(deps.require_user)):
     """重名不报错：直接返回已有标签，`created=false` 提示前端复用。"""
     tag, created = repo.create_tag(
-        user.id, name=payload.name, category=payload.category, tone=payload.tone
+        user.id,
+        name=payload.name,
+        category=payload.category,
+        tone=payload.tone,
+        prompt_token=payload.prompt_token,
+        lock_level=payload.lock_level,
+        anchor_enabled=payload.anchor_enabled,
     )
     response.status_code = 201 if created else 200
     payload_out = tag.public()
@@ -239,6 +290,9 @@ def update_tag(tag_id: int, payload: TagUpdate, user=Depends(deps.require_user))
         name=payload.name,
         category=payload.category,
         tone=payload.tone,
+        prompt_token=payload.prompt_token,
+        lock_level=payload.lock_level,
+        anchor_enabled=payload.anchor_enabled,
     )
     if tag is None:
         raise HTTPException(status_code=404, detail="标签不存在")
@@ -264,3 +318,46 @@ def tag_characters(tag_id: int, user=Depends(deps.require_user)) -> dict[str, An
     if tag is None:
         raise HTTPException(status_code=404, detail="标签不存在")
     return {"tag": tag.public(), "characters": repo.tag_usage(user.id, tag_id)}
+
+
+# --------------------------------------------------------------------------- #
+# 锚点
+# --------------------------------------------------------------------------- #
+
+
+@router.get("/anchors/meta")
+def anchor_meta() -> dict[str, Any]:
+    """锁级与分组的展示元数据，避免前端再抄一份枚举。"""
+    return {
+        "schema": anchor_kit.ANCHOR_SCHEMA,
+        "lock_levels": [
+            {
+                "value": level,
+                "label": presets.LOCK_LABELS[level],
+                "injected": level != "style",
+            }
+            for level in presets.TAG_LOCK_LEVELS
+        ],
+        "categories": [
+            {
+                "value": category,
+                "label": presets.CATEGORY_LABELS[category],
+                "default_lock_level": presets.default_lock_level(category),
+            }
+            for category in presets.TAG_CATEGORIES
+        ],
+        "limits": {
+            "immutable": anchor_kit.MAX_IMMUTABLE,
+            "identity": anchor_kit.MAX_IDENTITY,
+            "mutable": anchor_kit.MAX_MUTABLE,
+            "characters_per_shot": anchor_kit.MAX_CHARACTERS_PER_SHOT,
+        },
+    }
+
+
+@router.get("/characters/{character_id}/anchor", response_model=CharacterAnchorOut)
+def character_anchor(character_id: int, user=Depends(deps.require_user)):
+    character = repo.get_character(user.id, character_id)
+    if character is None:
+        raise HTTPException(status_code=404, detail="角色不存在")
+    return anchor_kit.compile_character(character).public()

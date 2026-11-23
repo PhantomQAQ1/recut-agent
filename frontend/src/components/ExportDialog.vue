@@ -10,6 +10,8 @@ const props = defineProps<{
   projectName: string
   model: string
   busy: boolean
+  /** G3：结构体检汇总，只提示不阻断。 */
+  lintSummary?: { total: number; missing_any: number; over_limit?: number }
 }>()
 
 const emit = defineEmits<{
@@ -47,6 +49,11 @@ const blocked = computed(() => summary.value.errors > 0 && !force.value)
 
       <p class="sheet-hint">
         {{ props.shots.length }} 个镜头 · {{ props.projectName || '未命名项目' }}
+      </p>
+
+      <p v-if="props.lintSummary && props.lintSummary.missing_any" class="export-lint">
+        <AlertTriangle :size="12" />
+        {{ props.lintSummary.missing_any }} 镜结构不完整（缺镜头 / 锚点 / 运镜 / 画质），导出不受影响
       </p>
 
       <div class="export-options">

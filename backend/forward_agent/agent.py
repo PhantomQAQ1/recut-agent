@@ -40,6 +40,12 @@ class DirectorCard(BaseModel):
 class AdapterOutput(BaseModel):
     cards: List[Dict[str, Any]] = Field(default_factory=list)
 
+class MultiAdapterOutput(BaseModel):
+    cards: List[Dict[str, Any]] = Field(default_factory=list)
+
+#: 只有这三家参与「一次出多版」；其它平台枚举留给后续扩展。
+SUPPORTED_PLATFORMS = ("jimeng", "kling", "runway")
+
 class ForwardAgent:
     """剧情/脑洞 -> 可编辑分镜卡片 -> 平台提示词。
 
@@ -129,6 +135,41 @@ class ForwardAgent:
         for row in out.cards:
             if "index" in row and "prompt" in row:
                 result[int(row["index"])] = str(row["prompt"])
+        return result
+
+    async def adapt_platforms(
+        self, items: List[Dict[str, Any]], platforms: List[str]
+    ) -> Dict[int, Dict[str, str]]:
+        """一次调用，把每条标准提示词改写成多个平台版。
+
+        与 `_adapt` 的区别：输入不是完整卡片，而是已经拼好的标准提示词
+        （后台补平台版时，前端手里只有成品文案）；输出按 index → {平台: 文案}。
+        任何形状异常都只丢当前项，不抛错——后台补失败不应影响主流程。
+        """
+        wanted = [p for p in platforms if p in SUPPORTED_PLATFORMS]
+        if not items or not wanted:
+            return {}
+        system = (_PROMPTS / "a3_multi_adapter.md").read_text(encoding="utf-8")
+        payload = {"platforms": wanted, "cards": items}
+        data = await self.provider.chat_json(model=self.model, messages=[
+            {"role": "system", "content": system},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        ])
+        out = MultiAdapterOutput.model_validate(data)
+        result: Dict[int, Dict[str, str]] = {}
+        for row in out.cards:
+            if not isinstance(row, dict) or "index" not in row:
+                continue
+            prompts = row.get("prompts")
+            if not isinstance(prompts, dict):
+                continue
+            row_result = {
+                key: str(value).strip()
+                for key, value in prompts.items()
+                if key in wanted and isinstance(value, str) and value.strip()
+            }
+            if row_result:
+                result[int(row["index"])] = row_result
         return result
 
 class DirectorCardList(BaseModel):

@@ -59,15 +59,36 @@ class Shot(BaseModel):
     # F1：本镜绑定的角色资产 id（存在 storyboard JSON 里，不需要单独建表）。
     # 模型若返回同名字段，会被 normalize_shot 丢弃，不能让模型改写绑定。
     character_ids: list[int] = Field(default_factory=list)
+    # G2：三家平台版提示词（jimeng / kling / runway），由 a3 适配器产出。
+    # 只作为「按需取用」的副本，标准版 prompt / runwayPrompt 仍是唯一事实来源。
+    platform_prompts: dict[str, str] = Field(default_factory=dict)
+    # G2：生成平台版时用的是哪一版标准提示词，用来判断是否已过期。
+    platform_source: str = ""
 
 
 ModelName = Literal["即梦 Jimeng", "可灵 Kling", "Runway Gen-3"]
+
+
+class CharacterAnchorIn(BaseModel):
+    """G1：前端传来的结构化人物锚点（由后端 anchor_kit 编译后下发，再原样回传）。
+
+    与 `anchor_kit.CharacterAnchor` 对齐。保留旧的 `anchors: list[str]`
+    作兼容输入：老项目和外部调用方只有扁平 token，仍要能正常生成。
+    """
+
+    character_id: int = 0
+    name: str = ""
+    immutable: list[str] = Field(default_factory=list, max_length=12)
+    identity: list[str] = Field(default_factory=list, max_length=6)
+    mutable: list[str] = Field(default_factory=list, max_length=8)
 
 
 class GenerateRequest(BaseModel):
     idea: str = Field(min_length=1, description="Story premise or creative idea")
     style: str = Field(default="燃向踩点")
     anchors: list[str] = Field(default_factory=list, max_length=12)
+    # 结构化锚点优先；为空时回退到 anchors 的扁平注入。
+    character_anchors: list[CharacterAnchorIn] = Field(default_factory=list, max_length=8)
     model: ModelName = "即梦 Jimeng"
 
 
@@ -104,10 +125,79 @@ class PlanResponse(BaseModel):
     plan: ShotPlan
 
 
+# --------------------------------------------------------------------------- #
+# G2：三家平台版提示词的后台补齐
+# --------------------------------------------------------------------------- #
+
+
+class PlatformFillRequest(BaseModel):
+    """把已经拼好的标准提示词交给适配器，批量生成其它平台版。
+
+    前端在拿到计划后异步调用，失败不影响主流程，所以这里不做重试。
+    """
+
+    shots: list[Shot] = Field(min_length=1, max_length=MAX_SHOTS)
+    platforms: list[str] = Field(default_factory=list, max_length=3)
+    style: str = ""
+    anchors: list[str] = Field(default_factory=list, max_length=12)
+    character_anchors: list[CharacterAnchorIn] = Field(default_factory=list, max_length=8)
+
+
+class PlatformVariant(BaseModel):
+    shot_id: int
+    platform_prompts: dict[str, str] = Field(default_factory=dict)
+    #: 这批平台版是基于哪一版标准提示词生成的，用于前端判断能否合并到某张卡片
+    source: str = ""
+
+
+class PlatformFillResponse(BaseModel):
+    status: Literal["ok"] = "ok"
+    variants: list[PlatformVariant] = Field(default_factory=list)
+    warning: str | None = None
+
+
+# --------------------------------------------------------------------------- #
+# G3：提示词结构体检（缺哪一段）
+# --------------------------------------------------------------------------- #
+
+
+class LintRequest(BaseModel):
+    shots: list[Shot] = Field(min_length=1, max_length=MAX_SHOTS)
+    anchors: list[str] = Field(default_factory=list, max_length=12)
+    character_anchors: list[CharacterAnchorIn] = Field(default_factory=list, max_length=8)
+    platform: ModelName = "即梦 Jimeng"
+
+
+class LintShotResult(BaseModel):
+    shot_id: int
+    missing: list[str] = Field(default_factory=list)
+    chars: int = 0
+    limit: int = 0
+    over_limit: bool = False
+
+
+class LintSummary(BaseModel):
+    total: int = 0
+    missing_any: int = 0
+    over_limit: int = 0
+
+
+class LintResponse(BaseModel):
+    status: Literal["ok"] = "ok"
+    shots: list[LintShotResult] = Field(default_factory=list)
+    summary: LintSummary = Field(default_factory=LintSummary)
+    #: 段名 → 中文名；前端直接用它渲染，避免两端各维护一份
+    labels: dict[str, str] = Field(default_factory=dict)
+
+
 class ExpandShotRequest(BaseModel):
     idea: str = Field(min_length=1)
     style: str = "燃向踩点"
     anchors: list[str] = Field(default_factory=list, max_length=12)
+    character_anchors: list[CharacterAnchorIn] = Field(default_factory=list, max_length=8)
+    # 本镜绑定的角色 id：据此做镜头级过滤，只注入这一镜真正出场的角色。
+    # 为空表示老项目没有绑定，退回项目级全量注入。
+    character_ids: list[int] = Field(default_factory=list, max_length=8)
     model: ModelName = "即梦 Jimeng"
     plan: ShotPlan
     index: int = Field(ge=1)
@@ -128,6 +218,7 @@ class RefineRequest(BaseModel):
     instruction: str = Field(min_length=1, max_length=300)
     model: ModelName = "即梦 Jimeng"
     anchors: list[str] = Field(default_factory=list, max_length=12)
+    character_anchors: list[CharacterAnchorIn] = Field(default_factory=list, max_length=8)
 
 
 class RefineResponse(BaseModel):

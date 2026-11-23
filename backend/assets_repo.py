@@ -51,6 +51,10 @@ class Tag:
     category: str
     tone: str
     usage_count: int = 0
+    # G1：中文 name 给人看，prompt_token 给模型用；空串表示不进提示词。
+    prompt_token: str = ""
+    lock_level: str = "style"
+    anchor_enabled: bool = True
 
     def public(self) -> dict[str, Any]:
         return {
@@ -59,7 +63,22 @@ class Tag:
             "category": self.category,
             "tone": self.tone,
             "usage_count": self.usage_count,
+            "prompt_token": self.prompt_token,
+            "lock_level": self.lock_level,
+            "anchor_enabled": self.anchor_enabled,
         }
+
+    @property
+    def anchors_prompt(self) -> bool:
+        """这个标签是否真的会进人物锚点块。
+
+        三个条件缺一不可：没被用户关掉、有英文 token、锁级不是纯风格。
+        """
+        return (
+            self.anchor_enabled
+            and bool(self.prompt_token.strip())
+            and self.lock_level in {"immutable", "identity", "mutable"}
+        )
 
 
 @dataclass(frozen=True)
@@ -97,13 +116,21 @@ class Character:
 
 
 def _tag_from_row(row: sqlite3.Row) -> Tag:
-    usage = row["usage_count"] if "usage_count" in row.keys() else 0
+    keys = row.keys()
+    usage = row["usage_count"] if "usage_count" in keys else 0
+    # 老库在迁移前可能读不到新列；用分组默认值兜底，不让查询炸掉。
+    category = row["category"]
+    lock_level = row["lock_level"] if "lock_level" in keys else None
+    enabled = row["anchor_enabled"] if "anchor_enabled" in keys else 1
     return Tag(
         id=row["id"],
         name=row["name"],
-        category=row["category"],
+        category=category,
         tone=row["tone"],
         usage_count=int(usage or 0),
+        prompt_token=(row["prompt_token"] if "prompt_token" in keys else "") or "",
+        lock_level=lock_level or presets.default_lock_level(category),
+        anchor_enabled=bool(enabled if enabled is not None else 1),
     )
 
 
@@ -152,10 +179,22 @@ def ensure_seeded(user_id: int) -> bool:
                 key = normalize_key(preset.name)
                 cursor = conn.execute(
                     """
-                    INSERT INTO tags (user_id, name, name_key, category, tone, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO tags (user_id, name, name_key, category, tone,
+                                      prompt_token, lock_level, anchor_enabled,
+                                      created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                     """,
-                    (user_id, preset.name, key, preset.category, preset.tone, now, now),
+                    (
+                        user_id,
+                        preset.name,
+                        key,
+                        preset.category,
+                        preset.tone,
+                        preset.prompt_token,
+                        preset.lock,
+                        now,
+                        now,
+                    ),
                 )
                 if cursor.rowcount:
                     tag_ids[key] = int(cursor.lastrowid or 0)
@@ -245,11 +284,23 @@ def _find_tag_by_key(conn: sqlite3.Connection, user_id: int, key: str) -> sqlite
     ).fetchone()
 
 
-def create_tag(user_id: int, *, name: str, category: str, tone: str) -> tuple[Tag, bool]:
+def create_tag(
+    user_id: int,
+    *,
+    name: str,
+    category: str,
+    tone: str,
+    prompt_token: str = "",
+    lock_level: str | None = None,
+    anchor_enabled: bool = True,
+) -> tuple[Tag, bool]:
     """创建标签。重名时不报错，直接返回已有标签（`created=False`）。
 
     这是边界情况①的落点：前端拿到 `created=False` 就可以提示"已存在，直接使用"，
     避免用户反复试同一个名字。
+
+    `lock_level` 留空时按分组给默认值（外观→immutable、人物→identity、
+    情绪→mutable、色调/光影→style），用户不必每次都选。
     """
     display = clean_name(name)
     if not display:
@@ -260,6 +311,12 @@ def create_tag(user_id: int, *, name: str, category: str, tone: str) -> tuple[Ta
         raise ValidationRejected(f"未知标签分组：{category}")
     if tone not in presets.TAG_TONES:
         raise ValidationRejected(f"未知配色：{tone}")
+    level = lock_level or presets.default_lock_level(category)
+    if level not in presets.TAG_LOCK_LEVELS:
+        raise ValidationRejected(f"未知锁定级别：{level}")
+    token = clean_name(prompt_token)
+    if len(token) > 120:
+        raise ValidationRejected("英文 token 最多 120 个字符")
 
     key = normalize_key(display)
     now = db.now_iso()
@@ -269,10 +326,23 @@ def create_tag(user_id: int, *, name: str, category: str, tone: str) -> tuple[Ta
             return get_tag(user_id, int(existing["id"])) or _tag_from_row(existing), False
         cursor = conn.execute(
             """
-            INSERT INTO tags (user_id, name, name_key, category, tone, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO tags (user_id, name, name_key, category, tone,
+                              prompt_token, lock_level, anchor_enabled,
+                              created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (user_id, display, key, category, tone, now, now),
+            (
+                user_id,
+                display,
+                key,
+                category,
+                tone,
+                token,
+                level,
+                1 if anchor_enabled else 0,
+                now,
+                now,
+            ),
         )
         tag_id = int(cursor.lastrowid or 0)
     tag = get_tag(user_id, tag_id)
@@ -287,6 +357,9 @@ def update_tag(
     name: str | None = None,
     category: str | None = None,
     tone: str | None = None,
+    prompt_token: str | None = None,
+    lock_level: str | None = None,
+    anchor_enabled: bool | None = None,
 ) -> Tag | None:
     assignments: list[str] = []
     values: list[Any] = []
@@ -306,6 +379,20 @@ def update_tag(
             raise ValidationRejected(f"未知配色：{tone}")
         assignments.append("tone = ?")
         values.append(tone)
+    if prompt_token is not None:
+        token = clean_name(prompt_token)
+        if len(token) > 120:
+            raise ValidationRejected("英文 token 最多 120 个字符")
+        assignments.append("prompt_token = ?")
+        values.append(token)
+    if lock_level is not None:
+        if lock_level not in presets.TAG_LOCK_LEVELS:
+            raise ValidationRejected(f"未知锁定级别：{lock_level}")
+        assignments.append("lock_level = ?")
+        values.append(lock_level)
+    if anchor_enabled is not None:
+        assignments.append("anchor_enabled = ?")
+        values.append(1 if anchor_enabled else 0)
     if not assignments:
         return get_tag(user_id, tag_id)
 
@@ -411,7 +498,8 @@ def _tags_for_characters(
     placeholders = ",".join("?" for _ in character_ids)
     rows = conn.execute(
         f"""
-        SELECT ct.character_id, t.id, t.name, t.category, t.tone
+        SELECT ct.character_id, t.id, t.name, t.category, t.tone,
+               t.prompt_token, t.lock_level, t.anchor_enabled
           FROM character_tags ct
           JOIN tags t ON t.id = ct.tag_id
          WHERE ct.character_id IN ({placeholders})

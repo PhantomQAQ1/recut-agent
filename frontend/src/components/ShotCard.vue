@@ -3,7 +3,7 @@
  * 单镜卡片：提示词是主体内容，参数压缩为徽标行。
  * F 组：显示绑定角色与一致性提醒；A 组：提供上移/下移重排。
  */
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import {
   AlertTriangle,
   ChevronDown,
@@ -13,6 +13,7 @@ import {
   ImagePlus,
   Link2,
   LoaderCircle,
+  LockKeyhole,
   MessageSquareText,
   Send,
   Sparkles,
@@ -20,8 +21,14 @@ import {
   X,
 } from 'lucide-vue-next'
 import { paletteBackground, paletteLabel } from '../lib/palettes'
-import { activePrompt, isRunway, type BindingChip, type Shot } from '../lib/types'
-import SceneLayer from './SceneLayer.vue'
+import {
+  PLATFORM_LABELS,
+  activePrompt,
+  isRunway,
+  type BindingChip,
+  type PromptLint,
+  type Shot,
+} from '../lib/types'
 
 const props = defineProps<{
   shot: Shot
@@ -30,12 +37,20 @@ const props = defineProps<{
   anchors: string[]
   refining?: boolean
   bindings?: BindingChip[]
+  /** G1：本镜将注入的固定外观 token（由绑定角色的 immutable 锚点汇总）。 */
+  lockedTokens?: string[]
+  /** G1 / R1：本镜相对上一出场镜丢掉的固定外观。 */
+  driftTokens?: string[]
+  /** G3：结构体检结果（缺哪一段）。 */
+  lint?: PromptLint | null
+  lintLabels?: Record<string, string>
   canMoveUp?: boolean
   canMoveDown?: boolean
 }>()
 
 const emit = defineEmits<{
   copy: [shot: Shot]
+  copied: [message: string]
   refine: [payload: { shot: Shot; instruction: string }]
   upload: [shot: Shot]
   removeReference: [shot: Shot]
@@ -62,6 +77,61 @@ const anchorHits = computed(() => {
   }))
 })
 const missingAnchors = computed(() => anchorHits.value.filter((item) => !item.hit))
+
+/** 本镜将被强制注入的固定外观，按是否已出现在提示词里分色。 */
+const lockedHits = computed(() => {
+  const haystack = `${props.shot.prompt}\n${props.shot.runwayPrompt}`.toLowerCase()
+  return (props.lockedTokens ?? []).map((text) => ({
+    text,
+    hit: haystack.includes(text.toLowerCase()),
+  }))
+})
+const drift = computed(() => props.driftTokens ?? [])
+
+/** G3：把后端返回的段名翻成中文，悬停时列出缺哪几段。 */
+const lintMissing = computed(() =>
+  (props.lint?.missing ?? []).map((key) => props.lintLabels?.[key] ?? key),
+)
+
+// ---- G2：平台版页签 -------------------------------------------------------
+const PLATFORM_ORDER = ['jimeng', 'kling', 'runway']
+
+/** 只展示真正生成过的平台；缺的平台不占位、不报错。 */
+const platformTabs = computed(() =>
+  PLATFORM_ORDER.filter((key) => Boolean(props.shot.platform_prompts?.[key])).map((key) => ({
+    key,
+    label: PLATFORM_LABELS[key] ?? key,
+    text: props.shot.platform_prompts?.[key] ?? '',
+  })),
+)
+
+const activeTab = ref<'standard' | string>('standard')
+
+/** 标准提示词被改写（微调 / 手改）后，平台版就过期了。 */
+const platformStale = computed(
+  () => Boolean(props.shot.platform_source) && props.shot.platform_source !== props.shot.prompt,
+)
+
+const displayText = computed(() => {
+  if (activeTab.value === 'standard') return promptText.value
+  return platformTabs.value.find((tab) => tab.key === activeTab.value)?.text ?? promptText.value
+})
+
+const displayLang = computed(() => {
+  if (activeTab.value === 'standard') return isRunway(props.model) ? '英文' : '中文'
+  return activeTab.value === 'runway' ? '英文' : '中文'
+})
+
+async function copyCurrent() {
+  const text = displayText.value
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    emit('copied', `已复制${activeTab.value === 'standard' ? '标准版' : '平台版'}提示词`)
+  } catch {
+    emit('copied', '复制失败，请检查浏览器剪贴板权限')
+  }
+}
 
 function submitRefine() {
   const instruction = props.shot.edit.trim()
@@ -115,7 +185,10 @@ function submitRefine() {
 
     <div class="scene-art" :style="{ backgroundImage: background }">
       <img v-if="hasReference" class="scene-reference" :src="referenceUrl" :alt="`${shot.title} 参考首帧`" />
-      <SceneLayer v-else :scene="shot.scene" />
+      <div v-else class="scene-placeholder">
+        <ImagePlus :size="16" />
+        <span>待补首帧</span>
+      </div>
       <div class="scene-caption">
         <span>SCENE {{ String(index + 1).padStart(2, '0') }}</span>
         <span>{{ hasReference ? '参考首帧' : '待补首帧' }}</span>
@@ -154,17 +227,64 @@ function submitRefine() {
         </button>
       </div>
 
+      <div v-if="lockedHits.length" class="shot-locked">
+        <span class="locked-title"><LockKeyhole :size="9" />固定外观</span>
+        <span
+          v-for="item in lockedHits"
+          :key="item.text"
+          class="locked-pill"
+          :class="{ miss: !item.hit }"
+          :title="item.hit ? '已在本镜提示词中出现' : '本镜提示词里缺这个固定外观'"
+        >{{ item.text }}</span>
+      </div>
+
+      <p v-if="drift.length" class="shot-drift">
+        <AlertTriangle :size="10" />
+        人物突变：上一镜还有「{{ drift.join(', ') }}」，本镜没有了
+      </p>
+
       <textarea v-model="shot.description" rows="2" aria-label="画面描述"></textarea>
     </div>
 
     <div class="prompt-block">
       <div class="prompt-head">
-        <span><Sparkles :size="12" /> AI PROMPT · {{ model }}</span>
-        <button class="copy-btn" type="button" @click="emit('copy', shot)">
+        <span>
+          <Sparkles :size="12" /> AI PROMPT · {{ model }}
+          <span
+            v-if="props.lint"
+            class="lint-badge"
+            :class="{ ok: !lintMissing.length }"
+            :title="lintMissing.length ? `缺少：${lintMissing.join('、')}` : '六段结构齐全'"
+          >{{ lintMissing.length ? `缺 ${lintMissing.join('·')}` : '结构完整' }}</span>
+        </span>
+        <button class="copy-btn" type="button" @click="copyCurrent">
           <Copy :size="12" />一键复制
         </button>
       </div>
-      <div class="prompt-text">{{ promptText || '尚未生成提示词' }}</div>
+
+      <div v-if="platformTabs.length" class="prompt-tabs">
+        <button
+          type="button"
+          class="prompt-tab"
+          :class="{ active: activeTab === 'standard' }"
+          @click="activeTab = 'standard'"
+        >标准</button>
+        <button
+          v-for="tab in platformTabs"
+          :key="tab.key"
+          type="button"
+          class="prompt-tab"
+          :class="{ active: activeTab === tab.key }"
+          @click="activeTab = tab.key"
+        >{{ tab.label }}</button>
+        <span
+          v-if="platformStale"
+          class="prompt-stale"
+          title="标准提示词已修改，平台版可能和当前内容不一致"
+        >平台版已过期</span>
+      </div>
+
+      <div class="prompt-text">{{ displayText || '尚未生成提示词' }}</div>
       <div class="prompt-foot">
         <span class="anchor-status">
           <template v-if="anchorHits.length">
@@ -190,7 +310,7 @@ function submitRefine() {
           >
             补齐 {{ missingAnchors.length }} 个
           </button>
-          <span>{{ promptText.length }} 字符 · {{ isRunway(model) ? '英文' : '中文' }}</span>
+          <span>{{ displayText.length }} 字符 · {{ displayLang }}</span>
         </span>
       </div>
     </div>

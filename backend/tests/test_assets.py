@@ -276,3 +276,99 @@ def test_replace_tags_requires_matching_version(bob):
 
 def _user_id(client: TestClient) -> int:
     return int(client.get("/api/v1/auth/me").json()["user"]["id"])
+
+
+# --------------------------------------------------------------------------- #
+# G1：人物锚点（标签 → 提示词）
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture(scope="module")
+def carol():
+    client = signed_in("carol-anchor@example.com")
+    yield client
+    client.__exit__(None, None, None)
+
+
+def test_preset_tags_expose_token_and_lock_level(carol):
+    tags = tags_by_name(carol)
+    circlet = tags[APPEARANCE_TAG]
+    assert circlet["prompt_token"] == "golden circlet"
+    assert circlet["lock_level"] == "immutable"
+    assert circlet["anchor_enabled"] is True
+    # 色调属于画面风格，不进人物锚点
+    assert tags["琥珀金"]["lock_level"] == "style"
+
+
+def test_character_payload_includes_compiled_anchor(carol):
+    character = carol.get("/api/v1/characters").json()[0]
+    anchor = character["anchor"]
+    assert anchor["name"] == "天命人"
+    # 三个外观标签 + prompt_anchor 字段，去重后合并进 immutable
+    for token in ("golden circlet", "brown fur", "dark iron armor", "monkey warrior"):
+        assert token in anchor["immutable"], token
+    labels = {item["label"] for item in anchor["sources"]}
+    assert APPEARANCE_TAG in labels
+
+
+def test_anchor_endpoint_matches_embedded_anchor(carol):
+    character = carol.get("/api/v1/characters").json()[0]
+    standalone = carol.get(f"/api/v1/characters/{character['id']}/anchor").json()
+    assert standalone["immutable"] == character["anchor"]["immutable"]
+
+
+def test_tag_lock_level_defaults_by_category(carol):
+    created = carol.post(
+        "/api/v1/tags", json={"name": "断裂披风", "category": "appearance"}
+    ).json()
+    assert created["lock_level"] == "immutable"
+    mood = carol.post("/api/v1/tags", json={"name": "恍惚", "category": "emotion"}).json()
+    assert mood["lock_level"] == "mutable"
+
+
+def test_tag_anchor_fields_are_editable(carol):
+    created = carol.post(
+        "/api/v1/tags",
+        json={
+            "name": "玉面獠牙",
+            "category": "appearance",
+            "prompt_token": "jade fanged mask",
+        },
+    ).json()
+    assert created["prompt_token"] == "jade fanged mask"
+
+    updated = carol.patch(
+        f"/api/v1/tags/{created['id']}",
+        json={"prompt_token": "jade mask", "lock_level": "mutable"},
+    ).json()
+    assert updated["prompt_token"] == "jade mask"
+    assert updated["lock_level"] == "mutable"
+
+
+def test_invalid_lock_level_is_rejected(carol):
+    response = carol.post(
+        "/api/v1/tags",
+        json={"name": "非法锁级", "category": "appearance", "lock_level": "nope"},
+    )
+    assert response.status_code == 422
+
+
+def test_tokenless_tag_does_not_enter_anchor(carol):
+    """只做筛选的标签（没英文 token）不应污染锚点。"""
+    tag = carol.post(
+        "/api/v1/tags", json={"name": "仅用于筛选", "category": "appearance"}
+    ).json()
+    character = carol.get("/api/v1/characters").json()[0]
+    updated = carol.patch(
+        f"/api/v1/characters/{character['id']}/tags", json={"add": [tag["id"]]}
+    ).json()
+    assert "仅用于筛选" in {item["name"] for item in updated["tags"]}
+    assert "仅用于筛选" not in updated["anchor"]["immutable"]
+
+
+def test_anchor_meta_exposes_lock_levels(carol):
+    meta = carol.get("/api/v1/anchors/meta").json()
+    values = {item["value"]: item for item in meta["lock_levels"]}
+    assert values["immutable"]["injected"] is True
+    assert values["style"]["injected"] is False
+    assert meta["limits"]["immutable"] >= 1

@@ -10,6 +10,7 @@ import json
 
 from openai import APIConnectionError, APIError, APITimeoutError, AsyncOpenAI
 
+import anchor_kit
 from config import settings
 from errors import UpstreamError
 from llm import create_json_completion, extract_json_object, vision_client
@@ -49,13 +50,14 @@ def _data_url(frame: bytes) -> str:
 
 
 def build_messages(frames: list[bytes], anchors: list[str], model: str, context: str) -> list[dict]:
-    anchor_text = "、".join(anchor.strip() for anchor in anchors if anchor.strip()) or "（未提供，请自行提炼）"
+    # 反向链路与正向共用同一套锚点块渲染，口径保持单一。
+    anchor_block = anchor_kit.render_for_prompt((), anchors)
     language = "英文结构化提示词" if "Runway" in model else "中文自然语言提示词"
     content: list[dict] = [
         {
             "type": "text",
             "text": (
-                f"{context}\n角色一致性锚点：{anchor_text}\n"
+                f"{context}\n{anchor_block}\n"
                 f"目标生成模型：{model}，因此提示词语言为{language}。\n"
                 "请按帧的时间顺序还原镜头并输出 JSON。"
             ),

@@ -100,6 +100,14 @@ CREATE TABLE IF NOT EXISTS tags (
                        CHECK (category IN ('character', 'emotion', 'palette', 'lighting', 'appearance')),
     tone       TEXT    NOT NULL DEFAULT 'neutral'
                        CHECK (tone IN ('amber', 'violet', 'rose', 'indigo', 'neutral')),
+    -- G1 人物锚点：中文 name 给人看，prompt_token 给模型用。
+    -- 空串表示"这个标签只做筛选，不进提示词"。
+    prompt_token   TEXT    NOT NULL DEFAULT '',
+    -- 锁定级别决定注入强度：immutable 每镜全量注入，identity 注入身份，
+    -- mutable 只在绑定镜头注入，style 不进人物锚点（交给项目级风格）。
+    lock_level     TEXT    NOT NULL DEFAULT 'style'
+                           CHECK (lock_level IN ('immutable', 'identity', 'mutable', 'style')),
+    anchor_enabled INTEGER NOT NULL DEFAULT 1,
     created_at TEXT    NOT NULL,
     updated_at TEXT    NOT NULL
 );
@@ -207,6 +215,31 @@ def _migrate() -> None:
         if "version" not in project_columns:
             # 老库补 version 列；ADD COLUMN 的常量默认值会把已有行一起填成 1
             conn.execute("ALTER TABLE projects ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+
+        # G1 人物锚点：标签补三列。
+        # ADD COLUMN 不带 CHECK（SQLite 对新增列的约束支持有限），
+        # 取值合法性由 presets.TAG_LOCK_LEVELS 在应用层把关。
+        tag_columns = {row["name"] for row in conn.execute("PRAGMA table_info(tags)")}
+        if "prompt_token" not in tag_columns:
+            conn.execute("ALTER TABLE tags ADD COLUMN prompt_token TEXT NOT NULL DEFAULT ''")
+        if "lock_level" not in tag_columns:
+            conn.execute(
+                "ALTER TABLE tags ADD COLUMN lock_level TEXT NOT NULL DEFAULT 'style'"
+            )
+            # 老库按分组回填默认锁级，让既有标签立刻具备合理语义：
+            # 外观 → 不可变，人物 → 身份，情绪 → 可变，色调/光影 → 风格。
+            for category, level in (
+                ("appearance", "immutable"),
+                ("character", "identity"),
+                ("emotion", "mutable"),
+            ):
+                conn.execute(
+                    "UPDATE tags SET lock_level = ? WHERE category = ?", (level, category)
+                )
+        if "anchor_enabled" not in tag_columns:
+            conn.execute(
+                "ALTER TABLE tags ADD COLUMN anchor_enabled INTEGER NOT NULL DEFAULT 1"
+            )
 
 
 # --------------------------------------------------------------------------- #
