@@ -1,7 +1,8 @@
-"""把 docs/PRD.md 转成排版好的 Word 文档。
+"""把 docs 下的 PRD Markdown 转成排版好的 Word 文档。
 
 用法（用 DSH 自带的 Python，它带有 python-docx）：
-    python docs/build_prd_docx.py
+    python docs/build_prd_docx.py                      # 默认 PRD.md → v1.0.docx
+    python docs/build_prd_docx.py 源.md 目标.docx        # 指定输入输出
 
 只处理 PRD 里实际用到的 Markdown 子集：标题、表格、代码块、引用、列表、分隔线。
 """
@@ -9,6 +10,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 
 from docx import Document
@@ -342,6 +344,17 @@ def build() -> Path:
     return TARGET
 
 
+def main(argv: list[str] | None = None) -> Path:
+    """命令行入口；不带参数时保持原来的 PRD.md → v1.0.docx 行为。"""
+    global SOURCE, TARGET
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv:
+        SOURCE = Path(argv[0]).resolve()
+    if len(argv) > 1:
+        TARGET = Path(argv[1]).resolve()
+    return build()
+
+
 if __name__ == "__main__":
-    path = build()
+    path = main()
     print(f"written: {path}")

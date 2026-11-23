@@ -1,5 +1,8 @@
 # ReCut Agent 产品需求文档（PRD）
 
+> **状态说明（2026-11-23）**：本文档是 v1.0 功能基线，部分内容已落后于代码（模型已接入魔搭、逆向已接 MCP、已容器化、测试实际 80 项）。
+> **后续迭代方向、版本计划与排期见 [PRD-v2.0-iteration-plan.md](PRD-v2.0-iteration-plan.md)**。
+
 | 项 | 内容 |
 |---|---|
 | 文档版本 | v1.0 |
@@ -118,10 +121,14 @@ ReCut Agent 站在这三者之间：**输出结构化、跨模型、可校验的
 | FR-3.2 | 空梗概拦截 | ✅ | 为空时禁用「生成分镜脚本」，`generate()` 内亦有兜底 |
 | FR-3.3 | 二创风格 | ✅ | 4 种，随项目保存 |
 | FR-3.4 | 生成模型选择 | ✅ | 即梦 Jimeng / 可灵 Kling / Runway Gen-3；决定输出中文还是结构化英文 |
-| FR-3.5 | 角色一致性锚点 | ✅ | **由所选角色的 `prompt_anchor` 派生**，不再手打字符串 |
+| FR-3.5 | 角色一致性锚点 | ✅ | **由所选角色编译而来**：外观标签的英文 token + `prompt_anchor`，不再手打字符串 |
 | FR-3.6 | 锚点命中统计 | ✅ | 每条锚点显示「命中镜头数 / 总镜头数」，未覆盖标黄 |
 | FR-3.7 | 项目补充词 | ✅ | 画风、镜头语言等不属于角色的词，单独一组 |
 | FR-3.8 | 卡片级锚点提示与补齐 | ✅ | 提示词脚注逐条显示命中状态；「补齐 N 个」按需注入，**不自动改写** |
+| FR-3.9 | 标签锚定与锁级 | ✅ | G1：标签带英文 `prompt_token` 与 `lock_level`（不可变 / 身份 / 可变 / 风格），中文给人看、英文给模型用 |
+| FR-3.10 | 独立锚点块注入 | ✅ | G1：生成 / 计划 / 展开 / 微调 / 反向统一注入「【人物锚点 · 不得改写】」块 + Not-Do 清单，不再用硬前缀 |
+| FR-3.11 | 镜头级锚点过滤 | ✅ | G1：按该镜 `character_ids` 只注入本镜出场角色，避免特写镜混入未出场人物 |
+| FR-3.12 | 跨镜人物突变提示 | ✅ | G1 / R1：相邻出场镜之间丢失固定外观 token 时在左栏与卡片提示，**只提示不改写** |
 
 ### 4.4 分镜生成
 
@@ -206,7 +213,7 @@ SQLite 单文件 `backend/recut.db`，WAL 模式，标准库 `sqlite3` 直连（
 | `login_attempts` | email, success, created_at | 用于失败锁定 |
 | `projects` | id, user_id, name, storyboard(JSON TEXT), version | storyboard ≤ 512KB；version 为乐观锁 |
 | `characters` | id, user_id, name, name_key, role_label, description, consistency, prompt_anchor, tone, version | `UNIQUE(user_id, name_key)`；consistency 预留未用 |
-| `tags` | id, user_id, name, name_key, category, tone | `UNIQUE(user_id, name_key)`；category 5 值枚举 |
+| `tags` | id, user_id, name, name_key, category, tone, prompt_token, lock_level, anchor_enabled | `UNIQUE(user_id, name_key)`；category 5 值枚举；lock_level ∈ immutable/identity/mutable/style（老库按 category 回填） |
 | `character_tags` | character_id, tag_id | 联合主键，双向级联删除 |
 | `uploads` | id, user_id, sha256, mime, bytes, width, height | 二进制存文件系统，`uploads/<sha256>.<ext>` |
 
