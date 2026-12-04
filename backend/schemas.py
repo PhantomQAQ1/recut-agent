@@ -58,7 +58,7 @@ class Shot(BaseModel):
     reference_image_id: int | None = None
     # F1：本镜绑定的角色资产 id（存在 storyboard JSON 里，不需要单独建表）。
     # 模型若返回同名字段，会被 normalize_shot 丢弃，不能让模型改写绑定。
-    character_ids: list[int] = Field(default_factory=list)
+    character_ids: list[int] | None = None
     # G2：三家平台版提示词（jimeng / kling / runway），由 a3 适配器产出。
     # 只作为「按需取用」的副本，标准版 prompt / runwayPrompt 仍是唯一事实来源。
     platform_prompts: dict[str, str] = Field(default_factory=dict)
@@ -196,8 +196,8 @@ class ExpandShotRequest(BaseModel):
     anchors: list[str] = Field(default_factory=list, max_length=12)
     character_anchors: list[CharacterAnchorIn] = Field(default_factory=list, max_length=8)
     # 本镜绑定的角色 id：据此做镜头级过滤，只注入这一镜真正出场的角色。
-    # 为空表示老项目没有绑定，退回项目级全量注入。
-    character_ids: list[int] = Field(default_factory=list, max_length=8)
+    # 缺失为旧项目继承；显式空列表表示不绑定人物。
+    character_ids: list[int] | None = Field(default=None, max_length=8)
     model: ModelName = "即梦 Jimeng"
     plan: ShotPlan
     index: int = Field(ge=1)

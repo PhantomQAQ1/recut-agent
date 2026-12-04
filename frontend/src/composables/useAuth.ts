@@ -97,6 +97,26 @@ async function login(email: string, password: string, remember: boolean): Promis
   }
 }
 
+async function register(email: string, displayName: string, password: string): Promise<boolean> {
+  if (loggingIn.value) return false
+  loggingIn.value = true
+  loginError.value = ''
+  try {
+    const data = await api.post<{ user: AuthUser; expires_at: string }>('/api/v1/auth/register', {
+      email,
+      display_name: displayName,
+      password,
+    })
+    user.value = data.user
+    return true
+  } catch (error) {
+    loginError.value = error instanceof Error ? error.message : '注册失败，请稍后重试'
+    return false
+  } finally {
+    loggingIn.value = false
+  }
+}
+
 async function logout(): Promise<void> {
   try {
     await api.post('/api/v1/auth/logout')
@@ -116,6 +136,7 @@ export function useAuth() {
     loginError,
     needsSetup,
     login,
+    register,
     setup,
     checkSetup,
     logout,

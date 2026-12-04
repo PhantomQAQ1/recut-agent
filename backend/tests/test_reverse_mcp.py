@@ -77,6 +77,22 @@ def test_anchors_are_prefixed_once():
     twice = reverse_mcp._apply_anchors(once, ["silhouette"])
     assert once.prompt.startswith("silhouette，")
     assert twice.prompt == once.prompt
+    assert "silhouette" in once.runwayPrompt
+    assert twice.runwayPrompt == once.runwayPrompt
+
+
+def test_anchors_complete_each_language_independently():
+    base = reverse_mcp._to_shot(
+        {"start": 0, "end": 4, "observation": {}},
+        {"video": {"zh": "golden circlet，角色走进房间", "en": "brown fur, enters"}}, 1,
+    )
+    result = reverse_mcp._apply_anchors(base, ["golden circlet", "brown fur", "golden circlet", " "])
+    assert result.prompt.count("golden circlet") == 1
+    assert result.prompt.count("brown fur") == 1
+    assert result.runwayPrompt.count("golden circlet") == 1
+    assert result.runwayPrompt.count("brown fur") == 1
+    assert reverse_mcp._apply_anchors(result, ["golden circlet", "brown fur"]) == result
+    assert reverse_mcp._apply_anchors(base, []) == base
 
 
 def test_engine_toggle_is_opt_in(monkeypatch):

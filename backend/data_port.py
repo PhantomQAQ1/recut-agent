@@ -4,12 +4,21 @@
 不会随代码上传，所以本地和部署环境是两套完全独立的数据。
 这条通道让用户能把本地的项目、角色、标签搬到另一个实例（反之亦然）。
 
-只搬结构化数据，不含密码哈希；参考首帧图片不包含（需要重新上传）。
+v2 仅包含角色及故事板白名单引用的自有图片，附长度及 SHA-256；
+每张最多 5 MiB、最多 100 张且合计最多 20 MiB，不含密码哈希。
+旧 v2 包的图片若没有长度和摘要字段仍可导入；有字段时必须匹配。
 """
 
 from __future__ import annotations
 
 from typing import Any
+from copy import deepcopy
+import base64
+import binascii
+import hashlib
+
+import uploads
+import character_references
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
@@ -26,7 +35,87 @@ router = APIRouter(
     dependencies=[Depends(verify_origin)],
 )
 
-EXPORT_VERSION = 1
+EXPORT_VERSION = 2
+MAX_IMAGES = 100
+MAX_IMAGE_TOTAL = 20 * 1024 * 1024
+
+
+def _valid_image(data: bytes, mime: str) -> bool:
+    if mime == "image/png":
+        return len(data) >= 24 and data.startswith(b"\x89PNG\r\n\x1a\n") and data[12:16] == b"IHDR"
+    if mime == "image/jpeg":
+        return len(data) >= 4 and data.startswith(b"\xff\xd8\xff") and data.endswith(b"\xff\xd9")
+    if mime == "image/webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    return False
+
+
+def _decode_images(items: Any) -> list[tuple[int, str, bytes]]:
+    if not isinstance(items, list) or len(items) > MAX_IMAGES:
+        raise ValidationRejected("图片列表无效或超过数量上限")
+    result = []
+    ids: set[int] = set()
+    total = 0
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValidationRejected("图片格式无效")
+        source, mime, encoded = item.get("source_id"), item.get("mime"), item.get("data")
+        if type(source) is not int or source <= 0 or source in ids or not isinstance(encoded, str) or not isinstance(mime, str):
+            raise ValidationRejected("图片来源 ID 或数据无效")
+        if len(encoded) > ((uploads.MAX_BYTES + 2) // 3) * 4:
+            raise ValidationRejected("图片超过大小上限")
+        try:
+            data = base64.b64decode(encoded, validate=True)
+        except (ValueError, binascii.Error):
+            raise ValidationRejected("图片编码无效")
+        length, digest = item.get("bytes"), item.get("sha256")
+        if ("bytes" in item and (type(length) is not int or length != len(data))) or ("sha256" in item and (not isinstance(digest, str) or digest != hashlib.sha256(data).hexdigest())):
+            raise ValidationRejected("图片长度或 SHA-256 不匹配")
+        total += len(data)
+        if not data or len(data) > uploads.MAX_BYTES or total > MAX_IMAGE_TOTAL or not _valid_image(data, mime):
+            raise ValidationRejected("图片格式无效或超过大小上限")
+        ids.add(source)
+        result.append((source, mime, data))
+    return result
+
+
+def _remap_storyboard(value: dict[str, Any], mapping: dict[int, int], image_mapping: dict[int, int] | None = None) -> tuple[dict[str, Any], int]:
+    """Only rewrite known reference fields; never trust source database IDs."""
+    result = deepcopy(value)
+    unresolved = 0
+
+    def rewrite(node: Any) -> None:
+        nonlocal unresolved
+        if not isinstance(node, dict):
+            return
+        ids = node.get("character_ids")
+        if ids is not None and not isinstance(ids, list):
+            node["character_ids"] = []
+            unresolved += 1
+        elif isinstance(ids, list):
+            mapped = []
+            for source in ids:
+                if type(source) is int and source in mapping:
+                    mapped.append(mapping[source])
+                else:
+                    unresolved += 1
+            node["character_ids"] = mapped
+        image = node.get("reference_image_id")
+        if image is not None:
+            target = (image_mapping or {}).get(image) if type(image) is int else None
+            node["reference_image_id"] = target
+            if target is None:
+                unresolved += 1
+
+    rewrite(result)
+    for shot in result.get("shots", []) if isinstance(result.get("shots"), list) else []:
+        rewrite(shot)
+    plan = result.get("plan")
+    if isinstance(plan, dict):
+        for shot in plan.get("shots", []) if isinstance(plan.get("shots"), list) else []:
+            if isinstance(shot, dict):
+                rewrite(shot.get("agent_shot"))
+    return result, unresolved
 
 
 class ImportResult(BaseModel):
@@ -35,10 +124,13 @@ class ImportResult(BaseModel):
     created_tags: int
     skipped_projects: list[str] = []
     skipped_characters: list[str] = []
+    unresolved_references: int = 0
+    warnings: list[str] = []
 
 
 def _character_payload(character: assets.Character) -> dict[str, Any]:
     return {
+        "source_id": character.id,
         "name": character.name,
         "role_label": character.role_label,
         "description": character.description,
@@ -54,16 +146,67 @@ def export_data(user=Depends(require_user)) -> dict[str, Any]:
     projects: list[dict[str, Any]] = []
     for summary in repo.list_projects(user.id):
         full = repo.get_project(user.id, int(summary["id"]))
-        if full is not None:
-            projects.append({"name": full.name, "storyboard": full.storyboard})
+        if full is None:
+            raise ValidationRejected("项目读取失败，无法完整导出")
+        projects.append({"name": full.name, "storyboard": full.storyboard})
+    characters = assets.list_characters(user.id)
+    with db.connect() as conn:
+        references = conn.execute("SELECT r.character_id, r.upload_id FROM character_references r JOIN characters c ON c.id = r.character_id WHERE c.user_id = ? ORDER BY r.created_at, r.upload_id", (user.id,)).fetchall()
+        image_ids = {int(r["upload_id"]) for r in references}
+        for project in projects:
+            storyboard = project["storyboard"]
+            nodes = [storyboard]
+            if isinstance(storyboard.get("shots"), list):
+                nodes.extend(storyboard["shots"])
+            plan = storyboard.get("plan")
+            if isinstance(plan, dict) and isinstance(plan.get("shots"), list):
+                nodes.extend(shot.get("agent_shot") for shot in plan["shots"] if isinstance(shot, dict))
+            for node in nodes:
+                if isinstance(node, dict) and node.get("reference_image_id") is not None:
+                    image_id = node["reference_image_id"]
+                    if type(image_id) is not int or image_id <= 0:
+                        raise ValidationRejected("项目图片引用无效，无法完整导出")
+                    image_ids.add(image_id)
+        if len(image_ids) > MAX_IMAGES:
+            raise ValidationRejected("图片超过迁移数量上限")
+        rows = []
+        for image_id in sorted(image_ids):
+            row = conn.execute("SELECT * FROM uploads WHERE user_id = ? AND id = ?", (user.id, image_id)).fetchone()
+            if row is None:
+                raise ValidationRejected("引用图片不存在或不属于当前用户，无法完整导出")
+            rows.append(row)
+    if len(rows) > MAX_IMAGES or sum(row["bytes"] for row in rows) > MAX_IMAGE_TOTAL:
+        raise ValidationRejected("图片超过迁移数量或总大小上限")
+    images = []
+    for row in rows:
+        mime, digest = row["mime"], row["sha256"]
+        if mime not in uploads.ALLOWED or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise ValidationRejected("图片元数据无效")
+        path = uploads.upload_root() / f"{digest}{uploads.ALLOWED[mime]}"
+        try:
+            if path.is_symlink() or row["bytes"] <= 0 or row["bytes"] > uploads.MAX_BYTES:
+                raise ValidationRejected("图片文件无效或超过大小上限")
+            with path.open("rb") as stream:
+                data = stream.read(uploads.MAX_BYTES + 1)
+        except OSError:
+            raise ValidationRejected("图片文件丢失，无法完整导出")
+        if len(data) != row["bytes"] or hashlib.sha256(data).hexdigest() != digest or not _valid_image(data, mime):
+            raise ValidationRejected("图片文件损坏或格式无效")
+        images.append({"source_id": row["id"], "mime": mime, "bytes": len(data), "sha256": digest, "data": base64.b64encode(data).decode("ascii")})
+    character_payloads = [_character_payload(item) for item in characters]
+    for item in character_payloads:
+        item["reference_image_ids"] = [r["upload_id"] for r in references if r["character_id"] == item["source_id"]]
     return {
         "version": EXPORT_VERSION,
+        "images": images,
         "exported_at": db.now_iso(),
         "email": user.email,
         "projects": projects,
-        "characters": [_character_payload(item) for item in assets.list_characters(user.id)],
+        "characters": character_payloads,
         "tags": [
-            {"name": tag.name, "category": tag.category, "tone": tag.tone}
+            {"name": tag.name, "category": tag.category, "tone": tag.tone,
+             "prompt_token": tag.prompt_token, "lock_level": tag.lock_level,
+             "anchor_enabled": tag.anchor_enabled}
             for tag in assets.list_tags(user.id)
         ],
     }
@@ -75,8 +218,9 @@ def import_data(payload: dict[str, Any], user=Depends(require_user)) -> ImportRe
 
     同名项目/角色会跳过（不覆盖、不重复），返回里会列出被跳过的名字。
     """
-    if payload.get("version") != EXPORT_VERSION:
-        raise ValidationRejected(f"不支持的数据版本，需要 version={EXPORT_VERSION}")
+    version = payload.get("version")
+    if type(version) is not int or version not in (1, EXPORT_VERSION):
+        raise ValidationRejected("不支持的数据版本，需要 version=1 或 2")
 
     tags_in = payload.get("tags") or []
     characters_in = payload.get("characters") or []
@@ -84,9 +228,43 @@ def import_data(payload: dict[str, Any], user=Depends(require_user)) -> ImportRe
     if not isinstance(tags_in, list) or not isinstance(characters_in, list) or not isinstance(projects_in, list):
         raise ValidationRejected("数据格式不正确")
 
+    if version == 2:
+        source_ids = [item.get("source_id") for item in characters_in if isinstance(item, dict)]
+        if len(source_ids) != len(characters_in) or any(type(i) is not int or i <= 0 for i in source_ids) or len(set(source_ids)) != len(source_ids):
+            raise ValidationRejected("角色 source_id 必须是唯一的正整数")
+
+    decoded_images = _decode_images(payload.get("images", [])) if version == 2 else []
+    if version == 2:
+        for item in characters_in:
+            refs = item.get("reference_image_ids", [])
+            if not isinstance(refs, list) or len(refs) > character_references.MAX_REFERENCES or any(type(ref) is not int or ref <= 0 for ref in refs) or len(set(refs)) != len(refs):
+                raise ValidationRejected("角色参考图列表无效")
+    image_mapping: dict[int, int] = {}
+    for source, mime, data in decoded_images:
+        digest = hashlib.sha256(data).hexdigest()
+        path = uploads.upload_root() / f"{digest}{uploads.ALLOWED[mime]}"
+        if path.is_symlink():
+            raise ValidationRejected("图片存储路径无效")
+        if not path.exists():
+            path.write_bytes(data)
+        else:
+            with path.open("rb") as stream:
+                existing_data = stream.read(uploads.MAX_BYTES + 1)
+            if existing_data != data:
+                raise ValidationRejected("图片存储文件冲突")
+        with db.transaction() as conn:
+            row = conn.execute("SELECT id FROM uploads WHERE user_id = ? AND sha256 = ?", (user.id, digest)).fetchone()
+            if row is None:
+                width, height = uploads._image_size(data)
+                cursor = conn.execute("INSERT INTO uploads (user_id, sha256, mime, bytes, width, height, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (user.id, digest, mime, len(data), width, height, db.now_iso()))
+                image_mapping[source] = int(cursor.lastrowid)
+            else:
+                image_mapping[source] = int(row["id"])
+
     # 1) 标签：按归一化名字去重，已存在就复用
-    tag_ids: dict[str, int] = {}
+    tag_ids: dict[str, int] = {assets.normalize_key(tag.name): tag.id for tag in assets.list_tags(user.id)}
     created_tags = 0
+    warnings: list[str] = []
     for item in tags_in:
         if not isinstance(item, dict):
             continue
@@ -99,8 +277,12 @@ def import_data(payload: dict[str, Any], user=Depends(require_user)) -> ImportRe
                 name=name,
                 category=str(item.get("category") or "character"),
                 tone=str(item.get("tone") or "neutral"),
+                prompt_token=str(item.get("prompt_token") or ""),
+                lock_level=item.get("lock_level"),
+                anchor_enabled=item.get("anchor_enabled", True) is True,
             )
         except AppError:
+            warnings.append(f"标签「{name}」无效，未导入。")
             continue
         tag_ids[assets.normalize_key(name)] = tag.id
         created_tags += int(created)
@@ -109,6 +291,7 @@ def import_data(payload: dict[str, Any], user=Depends(require_user)) -> ImportRe
     existing_characters = {assets.normalize_key(item.name) for item in assets.list_characters(user.id)}
     created_characters = 0
     skipped_characters: list[str] = []
+    character_mapping: dict[int, int] = {}
     for item in characters_in:
         if not isinstance(item, dict):
             continue
@@ -119,10 +302,17 @@ def import_data(payload: dict[str, Any], user=Depends(require_user)) -> ImportRe
         if key in existing_characters:
             skipped_characters.append(name)
             continue
-        tag_names = [str(tag).strip() for tag in (item.get("tags") or [])]
+        raw_tags = item.get("tags") or []
+        if not isinstance(raw_tags, list):
+            warnings.append(f"角色「{name}」的标签格式无效。")
+            raw_tags = []
+        tag_names = [str(tag).strip() for tag in raw_tags]
         linked = [tag_ids[assets.normalize_key(tag)] for tag in tag_names if assets.normalize_key(tag) in tag_ids]
+        for tag in tag_names:
+            if assets.normalize_key(tag) not in tag_ids:
+                warnings.append(f"角色「{name}」的标签「{tag}」未找到。")
         try:
-            assets.create_character(
+            character = assets.create_character(
                 user.id,
                 name=name,
                 role_label=str(item.get("role_label") or "")[:80],
@@ -132,13 +322,24 @@ def import_data(payload: dict[str, Any], user=Depends(require_user)) -> ImportRe
                 tag_ids=linked,
             )
         except AppError:
+            warnings.append(f"角色「{name}」无效，未导入。")
             continue
         existing_characters.add(key)
+        if version == 2:
+            character_mapping[item["source_id"]] = character.id
+            with db.transaction() as conn:
+                for source in item.get("reference_image_ids", []):
+                    target = image_mapping.get(source)
+                    if target is None:
+                        warnings.append(f"角色「{name}」的参考图未找到。")
+                    else:
+                        conn.execute("INSERT OR IGNORE INTO character_references (character_id, upload_id, created_at) VALUES (?, ?, ?)", (character.id, target, db.now_iso()))
         created_characters += 1
 
     # 3) 项目：同名的跳过
     existing_projects = {str(item["name"]) for item in repo.list_projects(user.id)}
     created_projects = 0
+    unresolved_references = 0
     skipped_projects: list[str] = []
     for item in projects_in:
         if not isinstance(item, dict):
@@ -150,6 +351,8 @@ def import_data(payload: dict[str, Any], user=Depends(require_user)) -> ImportRe
         storyboard = item.get("storyboard")
         if not isinstance(storyboard, dict):
             storyboard = {}
+        storyboard, unresolved = _remap_storyboard(storyboard, character_mapping, image_mapping)
+        unresolved_references += unresolved
         repo.create_project(user.id, name[:80], storyboard)
         existing_projects.add(name)
         created_projects += 1
@@ -160,4 +363,6 @@ def import_data(payload: dict[str, Any], user=Depends(require_user)) -> ImportRe
         created_tags=created_tags,
         skipped_projects=skipped_projects,
         skipped_characters=skipped_characters,
+        unresolved_references=unresolved_references,
+        warnings=warnings + (["未映射的角色或图片引用已清除，请重新关联。"] if unresolved_references else []),
     )

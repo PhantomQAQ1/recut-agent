@@ -82,12 +82,18 @@ async function onImportFile(event: Event) {
       created_tags: number
       skipped_projects: string[]
       skipped_characters: string[]
+      unresolved_references: number
+      warnings: string[]
     }>('/api/v1/data/import', payload)
     const skipped = result.skipped_projects.length + result.skipped_characters.length
-    flash(
-      `导入完成：项目 ${result.created_projects}、角色 ${result.created_characters}、标签 ${result.created_tags}` +
-        (skipped ? `；${skipped} 项同名已跳过` : ''),
-    )
+    const summary = `导入完成：项目 ${result.created_projects}、角色 ${result.created_characters}、标签 ${result.created_tags}` +
+      (skipped ? `；${skipped} 项同名已跳过` : '') +
+      (result.unresolved_references ? `；${result.unresolved_references} 个引用未能恢复` : '')
+    if (result.warnings?.length || result.unresolved_references) {
+      window.alert([summary, ...(result.warnings || [])].join('\n'))
+    } else {
+      flash(summary)
+    }
   } catch (exception) {
     flash(exception instanceof Error ? `导入失败：${exception.message}` : '导入失败')
   } finally {

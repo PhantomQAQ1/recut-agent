@@ -21,11 +21,14 @@ from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 import assets
+import character_references
 import auth
 import data_port
 import db
 import deps
 import exports
+import overseas_export
+import visual_semantic_check
 import forward_adapter
 import media
 import anchor_kit
@@ -85,6 +88,7 @@ PROTECTED_PREFIXES = (
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init_db()
+    character_references.init_db()
     logger.info("数据库就绪：%s", db.database_path())
     _bootstrap_admin()
     logger.info(
@@ -131,12 +135,17 @@ def _bootstrap_admin() -> None:
         )
         return
 
-    repositories.create_user(
-        email=email,
-        password_hash=security.hash_password(password),
-        display_name=(os.getenv("AUTH_BOOTSTRAP_NAME") or "管理员").strip(),
-        role="admin",
-    )
+    try:
+        repositories.create_initial_or_registered_user(
+            email=email,
+            password_hash=security.hash_password(password),
+            display_name=(os.getenv("AUTH_BOOTSTRAP_NAME") or "管理员").strip(),
+            setup=True,
+        )
+    except ConflictError:
+        # Another worker or /setup initialized the database first.
+        logger.info("系统已由其他请求或进程初始化")
+        return
     logger.info("已创建初始管理员 %s，请登录后立即修改密码", email)
 
 
@@ -174,8 +183,11 @@ app.add_middleware(
 app.include_router(auth.router)
 app.include_router(projects.router)
 app.include_router(assets.router)
+app.include_router(character_references.router)
 app.include_router(uploads.router)
 app.include_router(exports.router)
+app.include_router(overseas_export.router)
+app.include_router(visual_semantic_check.router)
 app.include_router(data_port.router)
 
 

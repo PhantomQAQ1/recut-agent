@@ -60,6 +60,13 @@ CREATE TABLE IF NOT EXISTS login_attempts (
 
 CREATE INDEX IF NOT EXISTS idx_attempts_email ON login_attempts(email, created_at);
 
+-- 独立注册请求窗口；在事务内记录，适用于多个工作进程。
+CREATE TABLE IF NOT EXISTS registration_attempts (
+    ip TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_registration_attempts ON registration_attempts(ip, created_at);
+
 CREATE TABLE IF NOT EXISTS projects (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,

@@ -111,6 +111,7 @@ class CharacterUpdate(BaseModel):
     prompt_anchor: str | None = None
     tone: Tone | None = None
     expected_version: int | None = None
+    tag_ids: list[int] | None = None
     # consistency 本轮不开放编辑：等接入真实比对算法后再由后台写入。
 
 
@@ -176,6 +177,7 @@ def list_characters(
 
 @router.post("/characters", response_model=CharacterOut, status_code=201)
 def create_character(payload: CharacterCreate, user=Depends(deps.require_user)):
+    repo.ensure_seeded(user.id)
     character = repo.create_character(
         user.id,
         name=payload.name,
@@ -206,6 +208,7 @@ def update_character(
         prompt_anchor=payload.prompt_anchor,
         tone=payload.tone,
         expected_version=payload.expected_version,
+        tag_ids=payload.tag_ids,
     )
     if updated is None:
         raise HTTPException(status_code=404, detail="角色不存在")
@@ -267,6 +270,7 @@ def list_tags(
 @router.post("/tags", response_model=TagCreatedOut)
 def create_tag(payload: TagCreate, response: Response, user=Depends(deps.require_user)):
     """重名不报错：直接返回已有标签，`created=false` 提示前端复用。"""
+    repo.ensure_seeded(user.id)
     tag, created = repo.create_tag(
         user.id,
         name=payload.name,

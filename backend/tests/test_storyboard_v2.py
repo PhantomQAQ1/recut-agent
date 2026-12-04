@@ -156,7 +156,7 @@ def test_shot_accepts_character_ids_but_model_cannot_inject_them():
     result = asyncio.run(
         storyboard.refine_shot(RefineRequest(shot=original, instruction="换个光"), client=fake)
     )
-    assert result.character_ids == []  # normalize 丢弃模型写入的绑定
+    assert result.character_ids is None  # 丢弃模型写入的绑定，缺省表示继承
 
 
 # --------------------------------------------------------------------------- #

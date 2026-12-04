@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { LoaderCircle, X } from 'lucide-vue-next'
+import CharacterReferences from './CharacterReferences.vue'
 import {
   CATEGORY_LABELS,
   CATEGORY_ORDER,
+  LOCK_LABELS,
   TONE_OPTIONS,
   type AssetTag,
   type Character,
@@ -22,6 +24,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   close: []
+  'references-changed': [characterId: number, change: { previous_version: number; version: number }]
   save: [payload: { fields: Record<string, string | Tone>; tagIds: number[] }]
 }>()
 
@@ -34,6 +37,7 @@ const selected = ref<number[]>([])
 const newTagName = ref('')
 const newTagCategory = ref<TagCategory>('appearance')
 const localError = ref('')
+const referencesBusy = ref(false)
 
 function reset() {
   const character = props.character
@@ -57,7 +61,7 @@ const grouped = computed(() =>
   })).filter((group) => group.items.length),
 )
 
-const canSave = computed(() => name.value.trim().length > 0 && !props.saving)
+const canSave = computed(() => name.value.trim().length > 0 && !props.saving && !referencesBusy.value)
 
 function toggle(id: number) {
   selected.value = selected.value.includes(id)
@@ -133,8 +137,27 @@ async function addTag() {
         <label class="sheet-field">
           <span>提示词锚点（英文，逗号分隔）</span>
           <input v-model="promptAnchor" placeholder="golden circlet, monkey warrior, brown fur" />
-          <small class="sheet-hint">本轮只保存不启用：不会自动改写项目里的锚点</small>
+          <small class="sheet-hint">保存后由后端编译锚点；以下信息展示上次保存的结果。</small>
         </label>
+
+        <section class="sheet-field" aria-label="已编译锚点信息">
+          <span>已编译锚点信息</span>
+          <template v-if="props.character?.anchor">
+            <div v-for="level in (['immutable', 'identity', 'mutable'] as const)" :key="level" class="anchor-level">
+              <strong>{{ LOCK_LABELS[level] }}</strong>
+              <span>{{ props.character.anchor[level].join('、') || '无' }}</span>
+            </div>
+            <div v-if="props.character.anchor.sources.length" class="anchor-sources">
+              <small v-for="(source, index) in props.character.anchor.sources" :key="`${source.token}-${index}`">
+                {{ source.token }} · {{ source.label }} · {{ LOCK_LABELS[source.lock_level] }}
+              </small>
+            </div>
+            <small class="sheet-hint">修改后保存可更新编译结果。</small>
+          </template>
+          <small v-else class="sheet-hint">尚无已编译锚点，保存后查看。</small>
+        </section>
+
+        <CharacterReferences :character-id="props.character?.id ?? null" :disabled="props.saving" @changed="(id, change) => emit('references-changed', id, change)" @busy="referencesBusy = $event" />
 
         <div class="sheet-field">
           <span>人像配色</span>
@@ -192,3 +215,9 @@ async function addTag() {
     </form>
   </div>
 </template>
+
+<style scoped>
+.anchor-level { display: flex; gap: 8px; font-size: 12px; }
+.anchor-level strong { white-space: nowrap; }
+.anchor-sources { display: grid; gap: 3px; opacity: .7; }
+</style>

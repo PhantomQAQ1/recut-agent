@@ -23,6 +23,7 @@ from typing import Any
 from starlette.concurrency import run_in_threadpool
 
 from errors import MissingConfigError, UpstreamError
+from prompt_builder import ensure_anchors
 from schemas import Shot, normalize_shot
 
 # 新包源码目录；若已 pip 安装则可省去 sys.path 注入
@@ -184,16 +185,11 @@ def _to_shot(shot: dict[str, Any], prompts: dict[str, Any], index: int) -> Shot:
 
 
 def _apply_anchors(shot: Shot, anchors: list[str]) -> Shot:
-    """把角色锚点补到提示词开头（与既有逆向路径的语义一致）。"""
-    tokens = [item.strip() for item in anchors if item.strip()]
-    if not tokens:
-        return shot
-    prefix = "、".join(tokens)
-    if shot.prompt.startswith(prefix):
-        return shot
-    return shot.model_copy(
-        update={"prompt": f"{prefix}，{shot.prompt}".strip("，"), "runwayPrompt": shot.runwayPrompt}
-    )
+    """分别补齐两种提示词缺失的锚点，保留已有正文。"""
+    return shot.model_copy(update={
+        "prompt": ensure_anchors(shot.prompt, anchors),
+        "runwayPrompt": ensure_anchors(shot.runwayPrompt, anchors),
+    })
 
 
 async def analyze_video(

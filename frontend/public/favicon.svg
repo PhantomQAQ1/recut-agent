@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="ReCut">
+  <rect width="64" height="64" rx="14" fill="#020617"/>
+  <rect x="14" y="16" width="36" height="32" rx="7" fill="#f59e0b"/>
+  <path d="M14 26h36" stroke="#111827" stroke-width="3"/>
+  <path d="M22 16l-4 10M34 16l-4 10M46 16l-4 10" stroke="#111827" stroke-width="3" stroke-linecap="round"/>
+  <rect x="21" y="33" width="9" height="10" rx="2" fill="#111827" opacity=".85"/>
+  <rect x="34" y="33" width="9" height="10" rx="2" fill="#111827" opacity=".85"/>
+</svg>

@@ -1,0 +1,513 @@
+/* ============================================================================
+ * ReCut Agent — 响应式与能力层样式
+ *
+ * 加载位置：main.ts 中在 style.css 之后引入，因此在同等特异性下本文件的规则胜出。
+ *
+ * 硬约束：≥1280px 区间不得产生任何视觉改动。
+ *   - 所有布局改动都写在 max-width 媒体查询里；
+ *   - 全局规则只允许「隐藏新增元素」或「修正无效属性」两类。
+ *
+ * 断点带（与 style.css 既有 720 / 1150 / 1600 对齐）：
+ *   ≥1600px    大屏        侧栏 280，沿用既有行为
+ *   1280–1599  桌面默认    冻结区
+ *   1024–1279  小笔记本    侧栏 235（沿用既有）
+ *   768–1023   平板        侧栏收为抽屉、卡片强制单列
+ *   ≤767px     手机        单列 + 抽屉 + 底部主操作条
+ * ==========================================================================*/
+
+/* ---------- 新增元素在桌面端全部隐藏 ---------- */
+.nav-toggle,
+.mobile-cta,
+.copy-touch {
+  display: none;
+}
+
+.drawer-backdrop {
+  display: none;
+}
+
+/* ---------- 能力层：触摸设备（没有 hover 状态） ---------- */
+/* 这些操作原本只靠 :hover 显形，触摸设备上永远不可达 */
+@media (hover: none), (pointer: coarse) {
+  .character-actions {
+    opacity: 1;
+  } /* 角色卡：编辑 / 删除 */
+  .scene-actions {
+    opacity: 1;
+  } /* 镜头卡：首帧上传 / 移除 */
+  .chip-actions {
+    display: inline-flex;
+  } /* 标签：编辑 / 删除 */
+}
+
+/* ---------- 能力层：尊重系统「减少动效」 ---------- */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* ---------- 移动浏览器视口单位 ---------- */
+/* 移动端地址栏伸缩会改变 vh；支持 dvh 时改用它，旧浏览器自动回退到原来的 vh */
+@supports (height: 100dvh) {
+  .workspace {
+    min-height: calc(100dvh - 66px);
+  }
+
+  .sheet-card {
+    max-height: 86dvh;
+  }
+
+  .asset-center {
+    max-height: 88dvh;
+  }
+}
+
+/* iOS 旋转屏幕时不要自动放大文字（仅移动端生效） */
+@media (max-width: 1023px) {
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+}
+
+/* ==========================================================================
+ * 平板带 768–1023：侧栏收成抽屉，故事板强制单列
+ * ========================================================================*/
+@media (max-width: 1023px) {
+  /* 顶栏汉堡 */
+  .nav-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    width: 40px;
+    height: 40px;
+    margin-right: 2px;
+    border: 1px solid #1e293b;
+    border-radius: 9px;
+    background: #0a1120;
+    color: #cbd5e1;
+    cursor: pointer;
+  }
+
+  /* 画布占满整行（原 235px 侧栏让位给抽屉） */
+  .workspace {
+    display: block;
+  }
+
+  /* 创作面板 -> 屏外抽屉 */
+  .left-panel {
+    display: block;
+    position: fixed;
+    top: 66px;
+    left: 0;
+    bottom: 0;
+    z-index: 80;
+    width: min(86vw, 330px);
+    max-width: 90vw;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 20px 18px calc(28px + env(safe-area-inset-bottom));
+    transform: translateX(-102%);
+    transition: transform 0.26s ease;
+    box-shadow: 0 0 70px #000c;
+  }
+
+  .left-panel.open {
+    transform: none;
+  }
+
+  .drawer-backdrop {
+    display: block;
+    position: fixed;
+    top: 66px;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 70;
+    background: #020617b8;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.22s ease;
+  }
+
+  .drawer-backdrop.show {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  /* 修发现 6：md 断点(768) 起就变两列，而此区间画布只有 ~540px */
+  .shot-list.grid-cols-1.md\:grid-cols-2 {
+    grid-template-columns: 1fr;
+  }
+
+  /* 空态文案按输入方式切换 */
+  .copy-desktop {
+    display: none;
+  }
+
+  .copy-touch {
+    display: inline;
+  }
+}
+
+/* ==========================================================================
+ * 手机带 ≤767：顶栏压缩、底部主操作条、竖排镜头计划、全屏资产中心、底部弹层
+ * ========================================================================*/
+@media (max-width: 767px) {
+  /* ---------- 顶栏压缩 ----------
+   * 实测(390px)：左侧组曾被子项撑开又反被压到 51px，子元素互相重叠。
+   * 这里给两侧组明确的伸缩规则，并按可用宽度砍掉非核心信息。 */
+  .topbar {
+    padding-inline: 8px;
+    padding-top: env(safe-area-inset-top);
+  }
+
+  header.topbar > div {
+    gap: 6px;
+  }
+
+  /* 左组可收缩，右组不收缩，避免互相挤压 */
+  header.topbar > div:first-child {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
+  header.topbar > div:last-child {
+    flex: 0 0 auto;
+  }
+
+  /* 品牌只留图标 */
+  .brand {
+    flex: 0 0 auto;
+  }
+
+  .brand > span:last-child {
+    display: none;
+  }
+
+  /* PROJECT 标签在手机上省掉，输入框自己够说明 */
+  .topbar .project-name > span {
+    display: none;
+  }
+
+  .project-name {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
+  .project-name input {
+    width: 78px;
+    min-width: 0;
+  }
+
+  .project-toggle {
+    width: 26px;
+    min-width: 26px;
+    height: 26px;
+    padding: 0;
+  }
+
+  /* 生成模型搬到抽屉里（见 .drawer-model / .drawer-select），顶栏不再占位 */
+  .topbar .select-wrap {
+    display: none;
+  }
+
+  /* 导出 / 资产 收成图标按钮（style.css 的 @720 版本被基础规则压掉，这里重新断言） */
+  .export-btn,
+  .asset-btn {
+    flex: 0 0 36px;
+    width: 36px;
+    min-width: 36px;
+    height: 36px;
+    min-height: 36px;
+    padding: 0;
+    justify-content: center;
+    gap: 0;
+    font-size: 0;
+    letter-spacing: 0;
+  }
+
+  .export-btn svg,
+  .asset-btn svg {
+    width: 16px;
+    height: 16px;
+    flex: 0 0 auto;
+  }
+
+  /* 用户名只留头像，协同状态条让位 */
+  .user-name {
+    display: none;
+  }
+
+  .collab-pill {
+    display: none;
+  }
+
+  /* 画布让出底部操作条的空间 */
+  .canvas {
+    padding-bottom: calc(84px + env(safe-area-inset-bottom));
+  }
+
+  /* ---------- 底部主操作条 ---------- */
+  .mobile-cta {
+    display: flex;
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 50;
+    gap: 9px;
+    padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+    background: linear-gradient(#050b16d9, #050b16f2);
+    border-top: 1px solid #1e293b;
+    backdrop-filter: blur(12px);
+  }
+
+  .mobile-cta-btn {
+    flex: 1;
+    height: 46px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    border: 0;
+    border-radius: 10px;
+    background: #f59e0b;
+    color: #111827;
+    font-size: 14px;
+    font-weight: 700;
+  }
+
+  /* ---------- 修发现 4：镜头计划 8 列固定网格 -> 三行卡片 ---------- */
+  .plan-row {
+    grid-template-columns: 26px minmax(0, 1fr) minmax(0, 1fr) 30px;
+    grid-template-areas:
+      'idx purpose purpose remove'
+      'idx dur scale state'
+      'idx lens move state';
+    gap: 7px 8px;
+    align-items: center;
+  }
+
+  .plan-row > .plan-index {
+    grid-area: idx;
+    align-self: start;
+    padding-top: 6px;
+  }
+
+  .plan-row > input {
+    grid-area: purpose;
+    width: 100%;
+  }
+
+  .plan-row > select:nth-of-type(1) {
+    grid-area: dur;
+  }
+
+  .plan-row > select:nth-of-type(2) {
+    grid-area: scale;
+  }
+
+  .plan-row > select:nth-of-type(3) {
+    grid-area: lens;
+  }
+
+  .plan-row > select:nth-of-type(4) {
+    grid-area: move;
+  }
+
+  .plan-row > .plan-state {
+    grid-area: state;
+  }
+
+  .plan-row > .plan-remove {
+    grid-area: remove;
+  }
+
+  /* ---------- 资产中心：手机全屏 ---------- */
+  .asset-center {
+    width: 100vw;
+    height: 100dvh;
+    max-height: 100dvh;
+    border: 0;
+    border-radius: 0;
+  }
+
+  .asset-center-body {
+    grid-template-columns: 1fr;
+    padding: 12px 14px;
+  }
+
+  .asset-search input {
+    width: 100%;
+  }
+
+  /* ---------- 对话框：改成底部弹层 ---------- */
+  .sheet-gate,
+  .asset-gate {
+    align-items: flex-end;
+    padding: 0;
+  }
+
+  .sheet-card {
+    width: 100%;
+    max-width: 100%;
+    max-height: 92dvh;
+    border-radius: 16px 16px 0 0;
+    padding: 18px 16px calc(18px + env(safe-area-inset-bottom));
+  }
+
+  /* ---------- 修发现 3：触摸目标放大 ---------- */
+  .icon-button,
+  .project-toggle,
+  .export-btn,
+  .asset-btn {
+    min-width: 40px;
+    min-height: 40px;
+  }
+
+  .character-actions button,
+  .scene-actions button {
+    width: 34px;
+    height: 34px;
+  }
+
+  .chip-actions button {
+    padding: 8px 6px;
+    font-size: 12px;
+  }
+
+  /* ---------- 故事板列表模式缩略图（原 90px 规则此前是死代码） ---------- */
+  .list-mode .shot-card {
+    grid-template-columns: 96px minmax(0, 1fr);
+  }
+
+  /* ---------- 修发现 5：排版下限，7–9px 在手机上不可读 ---------- */
+  .canvas-footer {
+    height: auto;
+    font-size: 11px;
+    padding-top: 10px;
+  }
+
+  .anchor-note,
+  .sidebar-footer {
+    font-size: 11px;
+  }
+
+  .prompt-text {
+    font-size: 13px;
+    line-height: 1.6;
+  }
+
+  .plan-row select,
+  .plan-row input {
+    height: 40px;
+    font-size: 13px;
+  }
+
+  .asset-center-foot,
+  .asset-center-state {
+    font-size: 11px;
+  }
+}
+
+
+/* ==========================================================================
+ * 手机抽屉里的「生成模型」——顶栏 select 在 ≤767 隐藏，这里补齐，功能不缺失
+ * ========================================================================*/
+.drawer-model,
+.drawer-select {
+  display: none;
+}
+
+.drawer-model {
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 16px 0 6px;
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+@media (max-width: 1023px) {
+  .drawer-model {
+    display: flex;
+  }
+
+  .drawer-select {
+    display: flex;
+  }
+}
+
+
+/* ==========================================================================
+ * 平板带 768–1023 顶栏压缩
+ * 768px 时 `md:` 前缀的类刚生效、「生成模型」标签出现，顶栏两侧组再次互相挤压，
+ * 这里单独给该区间一套规则（含上限 1023，避免影响 1024+ 桌面）。
+ * ========================================================================*/
+@media (min-width: 768px) and (max-width: 1023px) {
+  /* ===== 平板带顶栏压缩 ===== */
+  header.topbar > div {
+    gap: 8px;
+  }
+
+  header.topbar > div:first-child {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
+  header.topbar > div:last-child {
+    flex: 0 0 auto;
+  }
+
+  .brand {
+    flex: 0 0 auto;
+  }
+
+  /* 「生成模型」文字标签（Tailwind md:block）在此区间让位给下拉本身 */
+  .topbar .md\:block {
+    display: none;
+  }
+
+  .project-name {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
+  .project-name input {
+    width: 140px;
+    min-width: 0;
+  }
+
+  /* 导出 / 资产 收成图标按钮 */
+  .export-btn,
+  .asset-btn {
+    flex: 0 0 38px;
+    width: 38px;
+    min-width: 38px;
+    height: 38px;
+    min-height: 38px;
+    padding: 0;
+    justify-content: center;
+    gap: 0;
+    font-size: 0;
+    letter-spacing: 0;
+  }
+
+  .export-btn svg,
+  .asset-btn svg {
+    width: 16px;
+    height: 16px;
+    flex: 0 0 auto;
+  }
+
+  .user-name {
+    display: none;
+  }
+}

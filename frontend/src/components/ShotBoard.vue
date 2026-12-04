@@ -100,7 +100,7 @@ const driftByShot = computed(() => {
       @move-down="emit('move', { from: index, to: index + 1 })"
     />
     <button v-if="!props.shots.length" class="add-shot add-shot-empty" type="button" @click="emit('add')">
-      <Plus :size="15" />还没有镜头，先点左侧「生成分镜脚本」
+      <Plus :size="15" /><span class="copy-desktop">还没有镜头，先点左侧「生成分镜脚本」</span><span class="copy-touch">还没有镜头，点底部「打开创作面板」开始生成</span>
     </button>
     <button v-else class="add-shot" type="button" @click="emit('add')">
       <Plus :size="15" />添加镜头

@@ -1,10 +1,11 @@
-"""认证路由：登录、登出、当前用户、修改密码。
+"""认证路由：初始化、注册、登录、登出、当前用户、修改密码。
 
-注册**不开放**：账号由管理员用 `python -m scripts.manage_user create` 创建。
 找回密码 / 邮箱验证留到下一期。
 """
 
 from __future__ import annotations
+
+import re
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
@@ -98,11 +99,11 @@ def setup(payload: SetupRequest, request: Request, response: Response) -> dict[s
     if "@" not in email:
         raise ValidationRejected("邮箱格式不正确")
 
-    user = repo.create_user(
+    user = repo.create_initial_or_registered_user(
         email=email,
         password_hash=security.hash_password(payload.password),
         display_name=(payload.display_name or "管理员").strip() or "管理员",
-        role="admin",
+        setup=True,
     )
 
     token = security.new_session_token()
@@ -118,6 +119,38 @@ def setup(payload: SetupRequest, request: Request, response: Response) -> dict[s
         user_agent=request.headers.get("user-agent"),
     )
     repo.record_attempt(email=email, ip=ip, success=True, reason="setup")
+    set_session_cookie(response, token, remember=False)
+    return {"user": user.public(), "expires_at": expires_at}
+
+
+def limit_registration(request: Request) -> None:
+    if not repo.consume_registration_attempt(client_ip(request) or "unknown"):
+        raise HTTPException(status_code=429, detail="注册请求过于频繁，请稍后再试", headers={"Retry-After": "900"})
+
+
+@router.post("/register", status_code=201, dependencies=[Depends(verify_origin), Depends(limit_registration)])
+def register(payload: SetupRequest, request: Request, response: Response) -> dict[str, object]:
+    email = repo.normalize_email(payload.email)
+    # Avoid whitespace, multiple @ signs and empty local/domain components.
+    if not re.fullmatch(r"[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+", email):
+        raise ValidationRejected("邮箱格式不正确")
+    problem = security.password_problem(payload.password)
+    if problem:
+        raise ValidationRejected(problem)
+    user = repo.create_initial_or_registered_user(
+        email=email,
+        password_hash=security.hash_password(payload.password),
+        display_name=(payload.display_name or email.split("@", 1)[0]).strip() or email.split("@", 1)[0],
+        setup=False,
+    )
+    token = security.new_session_token()
+    expires_at = db.in_hours(settings.session_ttl_hours)
+    ip = client_ip(request)
+    repo.create_session(
+        digest=security.token_digest(token), user_id=user.id, expires_at=expires_at,
+        remember=False, ip=ip, user_agent=request.headers.get("user-agent"),
+    )
+    repo.record_attempt(email=email, ip=ip, success=True, reason="register")
     set_session_cookie(response, token, remember=False)
     return {"user": user.public(), "expires_at": expires_at}
 

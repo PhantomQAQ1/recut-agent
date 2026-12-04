@@ -295,3 +295,58 @@ def test_setup_creates_first_admin_then_closes(client):
         json={"email": "second@example.com", "password": "another-strong-password"},
     )
     assert again.status_code == 409
+
+
+def test_registration_validation_session_and_duplicate(client):
+    with db.connect() as conn:
+        conn.execute("DELETE FROM registration_attempts")
+        conn.execute("DELETE FROM users")
+    payload = {"email": "Member@Example.com", "password": PASSWORD, "role": "admin"}
+    assert client.post("/api/v1/auth/register", json=payload).status_code == 409
+    assert client.post("/api/v1/auth/setup", json={"email": "admin@example.com", "password": PASSWORD}).status_code == 201
+    assert client.post("/api/v1/auth/register", json={**payload, "email": "bad@@example.com"}).status_code == 422
+    assert client.post("/api/v1/auth/register", json={**payload, "password": "short"}).status_code == 422
+    assert client.post("/api/v1/auth/register", json=payload, headers={"Origin": "https://evil.example"}).status_code == 403
+    created = client.post("/api/v1/auth/register", json=payload)
+    assert created.status_code == 201
+    assert created.json()["user"]["role"] == "member"
+    assert created.json()["user"]["email"] == "member@example.com"
+    assert "HttpOnly" in created.headers["set-cookie"]
+    assert client.get("/api/v1/auth/me").json()["user"]["email"] == "member@example.com"
+    assert client.post("/api/v1/auth/register", json=payload).status_code == 409
+    assert client.post("/api/v1/auth/logout").status_code == 204
+    assert login(client, "member@example.com").status_code == 200
+
+
+def test_registration_rate_limit(client):
+    with db.connect() as conn:
+        conn.execute("DELETE FROM registration_attempts")
+    for _ in range(10):
+        assert client.post("/api/v1/auth/register", json={"email": "bad", "password": PASSWORD}).status_code == 422
+    response = client.post("/api/v1/auth/register", json={"email": "bad", "password": PASSWORD})
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "900"
+
+
+def test_concurrent_setup_and_registration(client):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    with db.connect() as conn:
+        conn.execute("DELETE FROM registration_attempts")
+        conn.execute("DELETE FROM users")
+    barrier = Barrier(3)
+    def submit(path, email):
+        barrier.wait()
+        with TestClient(main.app) as c:
+            return c.post(path, json={"email": email, "password": PASSWORD}).status_code
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = [pool.submit(submit, "/api/v1/auth/setup", f"admin{i}@example.com") for i in range(2)]
+        futures.append(pool.submit(submit, "/api/v1/auth/register", "member@example.com"))
+        statuses = [f.result() for f in futures]
+    assert statuses[:2].count(201) == 1
+    assert statuses[:2].count(409) == 1
+    assert statuses[2] in (201, 409)
+    users = repo.list_users()
+    assert sum(user.role == "admin" for user in users) == 1
+    assert users[0].role == "admin"

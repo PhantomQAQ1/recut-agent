@@ -274,6 +274,33 @@ def test_replace_tags_requires_matching_version(bob):
     assert [item["name"] for item in ok.json()["tags"]] == ["只留这个"]
 
 
+def test_atomic_character_update_rejects_stale_and_invalid_tags(bob):
+    character = bob.post('/api/v1/characters', json={'name': '原子保存测试'}).json()
+    tag = bob.post('/api/v1/tags', json={'name': '原子标签', 'category': 'character'}).json()
+    url = f"/api/v1/characters/{character['id']}"
+    saved = bob.patch(url, json={'description': '新描述', 'tag_ids': [tag['id']], 'expected_version': character['version']})
+    assert saved.status_code == 200
+    assert saved.json()['version'] == character['version'] + 1
+    stale = bob.patch(url, json={'description': '旧描述', 'tag_ids': [], 'expected_version': character['version']})
+    assert stale.status_code == 409
+    invalid = bob.patch(url, json={'description': '不应保存', 'tag_ids': [99999999], 'expected_version': saved.json()['version']})
+    assert invalid.status_code == 422
+    current = bob.get(url).json()
+    assert current['description'] == '新描述'
+    assert [t['id'] for t in current['tags']] == [tag['id']]
+    assert current['version'] == saved.json()['version']
+
+
+def test_character_delete_rejects_project_and_shot_references(bob):
+    character = bob.post('/api/v1/characters', json={'name': '引用保护测试'}).json()
+    project = bob.post('/api/v1/projects', json={'name': '引用项目', 'storyboard': {'character_ids': [character['id']], 'shots': [{'id': 7, 'character_ids': [character['id']]}]}})
+    assert project.status_code == 201
+    response = bob.delete(f"/api/v1/characters/{character['id']}")
+    assert response.status_code == 409
+    assert {item['scope'] for item in response.json()['used_by']} == {'project', 'shot'}
+    assert bob.get(f"/api/v1/characters/{character['id']}").status_code == 200
+
+
 def _user_id(client: TestClient) -> int:
     return int(client.get("/api/v1/auth/me").json()["user"]["id"])
 

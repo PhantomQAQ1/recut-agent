@@ -20,6 +20,7 @@ import {
   Trash2,
   X,
 } from 'lucide-vue-next'
+import SemanticCheckPanel from './SemanticCheckPanel.vue'
 import { paletteBackground, paletteLabel } from '../lib/palettes'
 import {
   PLATFORM_LABELS,
@@ -68,19 +69,21 @@ const hasReference = computed(() => Boolean(props.shot.reference_image_id))
 const referenceUrl = computed(() => `/api/v1/uploads/${props.shot.reference_image_id}`)
 const chips = computed(() => props.bindings ?? [])
 
-/** 每个锚点是否真的出现在这条提示词里（中英都看）。 */
+/** 每个锚点是否出现在当前显示的提示词里。 */
 const anchorHits = computed(() => {
-  const haystack = `${props.shot.prompt}\n${props.shot.runwayPrompt}`.toLowerCase()
+  const haystack = displayText.value.toLowerCase()
   return props.anchors.map((text) => ({
     text,
     hit: haystack.includes(text.toLowerCase()),
   }))
 })
 const missingAnchors = computed(() => anchorHits.value.filter((item) => !item.hit))
+// 平台提示词是只读副本，补齐操作只修改标准版。
+const injectionBlocked = computed(() => activeTab.value !== 'standard')
 
 /** 本镜将被强制注入的固定外观，按是否已出现在提示词里分色。 */
 const lockedHits = computed(() => {
-  const haystack = `${props.shot.prompt}\n${props.shot.runwayPrompt}`.toLowerCase()
+  const haystack = displayText.value.toLowerCase()
   return (props.lockedTokens ?? []).map((text) => ({
     text,
     hit: haystack.includes(text.toLowerCase()),
@@ -305,7 +308,8 @@ function submitRefine() {
             v-if="missingAnchors.length"
             class="anchor-fix"
             type="button"
-            :title="`把缺失的 ${missingAnchors.length} 个锚点补到提示词开头`"
+            :disabled="injectionBlocked"
+            :title="injectionBlocked ? '平台版为只读，请切换标准版补齐' : `把缺失的 ${missingAnchors.length} 个锚点补到提示词开头`"
             @click="emit('injectMissing', shot)"
           >
             补齐 {{ missingAnchors.length }} 个
@@ -314,6 +318,8 @@ function submitRefine() {
         </span>
       </div>
     </div>
+
+    <SemanticCheckPanel :key="shot.id" :prompt="shot.prompt" :runway-prompt="shot.runwayPrompt" />
 
     <div class="tweak-row">
       <MessageSquareText :size="14" />

@@ -9,7 +9,8 @@ import { onMounted, ref } from 'vue'
 import { LoaderCircle, LockKeyhole, ShieldCheck } from 'lucide-vue-next'
 import { useAuth } from '../composables/useAuth'
 
-const { login, setup, loggingIn, loginError, needsSetup, checkSetup } = useAuth()
+const { login, register, setup, loggingIn, loginError, needsSetup, checkSetup } = useAuth()
+const isRegistering = ref(false)
 
 const email = ref('')
 const password = ref('')
@@ -27,6 +28,41 @@ async function submitLogin() {
   if (loggingIn.value) return
   await login(email.value.trim(), password.value, remember.value)
   password.value = ''
+}
+
+function switchMode(registerMode: boolean) {
+  if (loggingIn.value) return
+  isRegistering.value = registerMode
+  localError.value = ''
+  loginError.value = ''
+  password.value = ''
+  confirm.value = ''
+}
+
+async function submitRegister() {
+  if (loggingIn.value) return
+  localError.value = ''
+  if (!email.value.trim().includes('@')) {
+    localError.value = '请填写有效的邮箱'
+    return
+  }
+  if (!displayName.value.trim()) {
+    localError.value = '请填写显示名称'
+    return
+  }
+  if (password.value.length < 10) {
+    localError.value = '密码至少需要 10 位'
+    return
+  }
+  if (password.value !== confirm.value) {
+    localError.value = '两次输入的密码不一致'
+    return
+  }
+  const ok = await register(email.value.trim(), displayName.value.trim(), password.value)
+  if (ok) {
+    password.value = ''
+    confirm.value = ''
+  }
 }
 
 async function submitSetup() {
@@ -53,7 +89,7 @@ async function submitSetup() {
 </script>
 
 <template>
-  <div class="login-gate" role="dialog" aria-modal="true" :aria-label="needsSetup ? '初始化管理员' : '登录'">
+  <div class="login-gate" role="dialog" aria-modal="true" :aria-label="needsSetup ? '初始化管理员' : isRegistering ? '注册' : '登录'">
     <form v-if="needsSetup" class="login-card" @submit.prevent="submitSetup">
       <div class="login-brand">
         <span class="brand-icon"><ShieldCheck :size="18" /></span>
@@ -102,6 +138,35 @@ async function submitSetup() {
       <p class="login-hint">这个入口只在系统还没有任何账号时出现；创建成功后自动关闭</p>
     </form>
 
+    <form v-else-if="isRegistering" class="login-card" @submit.prevent="submitRegister">
+      <div class="login-brand">
+        <span class="brand-icon"><LockKeyhole :size="18" /></span>
+        <div><b>注册账号</b><small>创建账号后自动登录</small></div>
+      </div>
+      <label class="login-field">
+        <span>邮箱</span>
+        <input v-model="email" type="email" autocomplete="email" required placeholder="you@example.com" />
+      </label>
+      <label class="login-field">
+        <span>显示名称</span>
+        <input v-model="displayName" type="text" maxlength="40" required placeholder="显示名称" />
+      </label>
+      <label class="login-field">
+        <span>密码</span>
+        <input v-model="password" type="password" autocomplete="new-password" required placeholder="至少 10 位" />
+      </label>
+      <label class="login-field">
+        <span>确认密码</span>
+        <input v-model="confirm" type="password" autocomplete="new-password" required placeholder="再输入一次" />
+      </label>
+      <p v-if="localError || loginError" class="login-error">{{ localError || loginError }}</p>
+      <button class="login-submit" type="submit" :disabled="loggingIn">
+        <LoaderCircle v-if="loggingIn" class="spin" :size="15" />
+        {{ loggingIn ? '正在注册…' : '注册并进入' }}
+      </button>
+      <p class="login-hint">已有账号？<button type="button" :disabled="loggingIn" @click="switchMode(false)">返回登录</button></p>
+    </form>
+
     <form v-else class="login-card" @submit.prevent="submitLogin">
       <div class="login-brand">
         <span class="brand-icon"><LockKeyhole :size="18" /></span>
@@ -142,7 +207,8 @@ async function submitSetup() {
         {{ loggingIn ? '正在登录…' : '登录' }}
       </button>
 
-      <p class="login-hint">账号由管理员创建；连续输错会被临时锁定，忘记密码请联系管理员</p>
+      <p class="login-hint">没有账号？<button type="button" :disabled="loggingIn" @click="switchMode(true)">注册账号</button></p>
+      <p class="login-hint">连续输错会被临时锁定，忘记密码请联系管理员</p>
     </form>
   </div>
 </template>

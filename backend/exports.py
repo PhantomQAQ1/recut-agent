@@ -14,6 +14,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
 import struct
 import uuid
 import zipfile
@@ -23,6 +24,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 import repositories as repo
 from deps import require_user
@@ -71,10 +73,42 @@ def solid_png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
 
 
 def _shot_seconds(duration: str) -> int:
-    try:
-        return max(1, int(str(duration).rstrip("s")))
-    except (TypeError, ValueError):
-        return 4
+    if not isinstance(duration, str) or not re.fullmatch(r"\d{2}s", duration):
+        raise ValueError("时长必须是两位数字加 s，且大于零")
+    seconds = int(duration[:2])
+    if seconds <= 0:
+        raise ValueError("时长必须大于零")
+    return seconds
+
+
+def _srt_time(milliseconds: int) -> str:
+    hours, milliseconds = divmod(milliseconds, 3_600_000)
+    minutes, milliseconds = divmod(milliseconds, 60_000)
+    seconds, milliseconds = divmod(milliseconds, 1_000)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d},{milliseconds:03d}"
+
+
+def _shots_srt(shots: list[dict[str, Any]]) -> str:
+    blocks = []
+    cursor = 0
+    for index, shot in enumerate(shots, 1):
+        end = cursor + _shot_seconds(shot.get("duration")) * 1000
+        text = str(shot.get("prompt") or shot.get("title") or f"SHOT {index:02d}").strip()
+        blocks.append(f"{index}\n{_srt_time(cursor)} --> {_srt_time(end)}\n{text}")
+        cursor = end
+    return "\n\n".join(blocks) + "\n"
+
+
+def _reference_png(data: bytes) -> tuple[bytes, int, int]:
+    with Image.open(io.BytesIO(data)) as image:
+        if image.format not in {"PNG", "JPEG", "WEBP"}:
+            raise ValueError("不支持的图片格式")
+        image.load()
+        image = ImageOps.exif_transpose(image)
+        width, height = image.size
+        output = io.BytesIO()
+        image.save(output, format="PNG")
+        return output.getvalue(), width, height
 
 
 def _palette_rgb(palette: str) -> tuple[int, int, int]:
@@ -136,9 +170,9 @@ def _shots_csv(shots: list[dict[str, Any]]) -> str:
     return "\ufeff" + buffer.getvalue()  # BOM，Excel 直接打开不乱码
 
 
-def _draft_content(project_name: str, shots: list[dict[str, Any]]) -> dict[str, Any]:
+def _draft_content(project_name: str, shots: list[dict[str, Any]], draft_id: str | None = None, image_sizes: list[tuple[int, int]] | None = None) -> dict[str, Any]:
     """尽力构造剪映草稿结构。字段名参考社区逆向结果，不保证版本兼容。"""
-    draft_id = str(uuid.uuid4()).upper()
+    draft_id = draft_id or str(uuid.uuid4()).upper()
     video_materials: list[dict[str, Any]] = []
     text_materials: list[dict[str, Any]] = []
     video_segments: list[dict[str, Any]] = []
@@ -156,8 +190,8 @@ def _draft_content(project_name: str, shots: list[dict[str, Any]]) -> dict[str, 
             "type": "photo",
             "path": f"materials/{image_name}",
             "duration": duration_us,
-            "width": CANVAS_WIDTH,
-            "height": CANVAS_HEIGHT,
+            "width": image_sizes[index - 1][0] if image_sizes else 64,
+            "height": image_sizes[index - 1][1] if image_sizes else 36,
             "material_name": image_name,
         })
         video_segments.append({
@@ -200,13 +234,13 @@ def _draft_content(project_name: str, shots: list[dict[str, Any]]) -> dict[str, 
     }
 
 
-def _draft_meta(project_name: str, draft_id: str) -> dict[str, Any]:
+def _draft_meta(project_name: str, draft_id: str, duration: int = 0) -> dict[str, Any]:
     return {
         "draft_id": draft_id,
         "draft_name": project_name,
         "draft_fold_path": "",
         "draft_root_path": "",
-        "tm_duration": 0,
+        "tm_duration": duration,
         "tm_draft_create": 0,
         "tm_draft_modified": 0,
     }
@@ -223,43 +257,71 @@ READ_ME = """ReCut Agent · 剪映草稿（实验性）
 如果导入失败，请直接使用同目录下的：
 - shots.md   人读版分镜表（含中英提示词）
 - shots.csv  表格版，可直接用 Excel 打开
+- shots.srt  按镜头时间线生成的字幕
+- warnings.txt  参考图缺失或无法读取时的提示
 
-把整个文件夹放到剪映的草稿目录下，或在剪映里尝试「导入草稿」。
+Windows 使用提示：先完整解压 ZIP；不要直接把 ZIP 当作草稿。
+可备份已有草稿后，将 recut-draft 文件夹复制到当前剪映设置中显示的草稿目录，
+再尝试在剪映中查看。实际目录、识别方式及是否支持取决于剪映版本；
+此实验性结构和相对素材路径尚未经 Windows 剪映实测，可能无法识别或显示素材。
+不要覆盖已有同名草稿；如无法识别，请使用上述素材、分镜表和字幕自行导入。
 """
 
 
 @router.get("/{project_id}/export/jianying")
-def export_jianying(project_id: int, user=Depends(require_user)) -> Response:
+def export_jianying(project_id: int, expected_version: int | None = None, user=Depends(require_user)) -> Response:
     project = repo.get_project(user.id, project_id)
     if project is None:
         raise HTTPException(status_code=404, detail="项目不存在")
+    if expected_version is not None and project.version != expected_version:
+        raise HTTPException(status_code=409, detail="项目已更新，请重新保存后导出")
 
     storyboard = project.storyboard or {}
     shots = storyboard.get("shots") or []
     if not isinstance(shots, list) or not shots:
         raise HTTPException(status_code=422, detail="当前项目还没有镜头，无法导出")
 
+    for index, shot in enumerate(shots, 1):
+        if not isinstance(shot, dict):
+            raise HTTPException(status_code=422, detail=f"第 {index} 镜格式无效")
+        try:
+            _shot_seconds(shot.get("duration"))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=f"第 {index} 镜：{exc}") from exc
+
     project_name = project.name or "未命名项目"
     draft_id = str(uuid.uuid4()).upper()
+    images: list[tuple[bytes, int, int]] = []
+    warnings: list[str] = []
+    for index, shot in enumerate(shots, 1):
+        reference_id = shot.get("reference_image_id")
+        image = None
+        if reference_id is not None:
+            data = _load_reference(user.id, reference_id) if type(reference_id) is int else None
+            if data is not None:
+                try:
+                    image = _reference_png(data)
+                except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
+                    pass
+            if image is None:
+                warnings.append(f"SHOT {index:02d}：参考图片缺失、无权访问或格式无效，已使用占位图。")
+        if image is None:
+            image = (solid_png(64, 36, _palette_rgb(str(shot.get("palette") or ""))), 64, 36)
+        images.append(image)
 
+    content = _draft_content(project_name, shots, draft_id, [(w, h) for _, w, h in images])
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         root = "recut-draft"
-        archive.writestr(f"{root}/draft_content.json", json.dumps(_draft_content(project_name, shots), ensure_ascii=False, indent=2))
-        archive.writestr(f"{root}/draft_meta_info.json", json.dumps(_draft_meta(project_name, draft_id), ensure_ascii=False, indent=2))
+        archive.writestr(f"{root}/draft_content.json", json.dumps(content, ensure_ascii=False, indent=2))
+        archive.writestr(f"{root}/draft_meta_info.json", json.dumps(_draft_meta(project_name, draft_id, content["duration"]), ensure_ascii=False, indent=2))
         archive.writestr(f"{root}/README.txt", READ_ME)
         archive.writestr(f"{root}/shots.md", _shot_markdown(project_name, shots))
         archive.writestr(f"{root}/shots.csv", _shots_csv(shots))
-
-        for index, shot in enumerate(shots, start=1):
-            image_name = f"materials/shot-{index:02d}.png"
-            reference_id = shot.get("reference_image_id")
-            data: bytes | None = None
-            if isinstance(reference_id, int):
-                data = _load_reference(user.id, reference_id)
-            if data is None:
-                data = solid_png(64, 36, _palette_rgb(str(shot.get("palette") or "")))
-            archive.writestr(f"{root}/{image_name}", data)
+        archive.writestr(f"{root}/shots.srt", _shots_srt(shots))
+        archive.writestr(f"{root}/warnings.txt", "\n".join(warnings) + "\n" if warnings else "没有缺失的参考图片。\n")
+        for index, (data, _, _) in enumerate(images, 1):
+            archive.writestr(f"{root}/materials/shot-{index:02d}.png", data)
 
     filename = f"{project_name}-jianying-draft.zip"
     # HTTP 头只能放 latin-1，中文文件名必须用 RFC 5987 的 filename* 形式。
@@ -285,4 +347,7 @@ def _load_reference(user_id: int, upload_id: int) -> bytes | None:
     if row is None:
         return None
     path = upload_root() / f"{row['sha256']}{UPLOAD_SUFFIXES.get(row['mime'], '')}"
-    return path.read_bytes() if path.exists() else None
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None

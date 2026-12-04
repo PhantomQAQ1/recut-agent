@@ -136,7 +136,9 @@ def test_select_for_shot_without_binding_keeps_all():
     """老项目没有 character_ids：退回项目级注入，不能一下子丢掉全部锚点。"""
     a = anchor_of(1, "天命人", "golden circlet")
     b = anchor_of(2, "神秘身影", "hooded cloak")
-    assert len(anchor_kit.select_for_shot([a, b], [])) == 2
+    assert len(anchor_kit.select_for_shot([a, b], None)) == 2
+    assert anchor_kit.select_for_shot([a, b], []) == []
+    assert anchor_kit.render_for_prompt([], ["golden circlet"], []) == ""
 
 
 def test_select_for_shot_follows_binding_order():
@@ -174,7 +176,7 @@ def test_flat_anchors_fall_back_to_single_block():
     assert "golden circlet, brown fur" in text
 
 
-def test_structured_anchors_win_over_flat():
+def test_structured_anchors_merge_project_extras():
     class Payload:
         character_id = 9
         name = "神秘身影"
@@ -182,9 +184,63 @@ def test_structured_anchors_win_over_flat():
         identity: list[str] = []
         mutable: list[str] = []
 
-    text = anchor_kit.render_for_prompt([Payload()], ["should-be-ignored"])
+    text = anchor_kit.render_for_prompt([Payload()], ["Hooded  Cloak", "project extra"])
     assert "hooded cloak" in text
-    assert "should-be-ignored" not in text
+    assert "项目补充词：project extra" in text
+    assert "Hooded  Cloak" not in text
+
+
+def test_project_extras_survive_shot_filter_without_leaking_other_roles():
+    class Payload:
+        def __init__(self, cid, token, mutable):
+            self.character_id = cid
+            self.name = f"角色{cid}"
+            self.immutable = [token]
+            self.identity = []
+            self.mutable = [mutable]
+
+    payload = [Payload(1, "golden circlet", "fervent"), Payload(2, "hooded cloak", "sad")]
+    flat = ["golden circlet", "fervent", "hooded cloak", "sad", "extra", "Extra"]
+    text = anchor_kit.render_for_prompt(payload, flat, [1])
+    assert "golden circlet" in text and "fervent" in text
+    assert "hooded cloak" not in text and "sad" not in text
+    assert text.count("extra") == 1
+    empty = anchor_kit.render_for_prompt(payload, flat, [])
+    assert "项目补充词：extra" in empty
+    assert all(token not in empty for token in flat[:4])
+    unbound = anchor_kit.render_for_prompt(payload, flat, [99])
+    assert "项目补充词：extra" in unbound
+    assert all(token not in unbound for token in flat[:4])
+
+
+def test_project_extras_do_not_consume_character_limit():
+    class Payload:
+        def __init__(self, cid):
+            self.character_id = cid
+            self.name = f"角色{cid}"
+            self.immutable = [f"token{cid}"]
+            self.identity = []
+            self.mutable = []
+
+    payload = [Payload(i) for i in range(1, 6)]
+    text = anchor_kit.render_for_prompt(payload, ["extra"])
+    assert "项目补充词：extra" in text
+    assert all(f"token{i}" in text for i in range(1, 5))
+    assert "token5" not in text
+    assert "项目补充词的固定外观" not in text
+
+
+def test_truncated_character_tokens_are_not_promoted_to_extras():
+    class Payload:
+        character_id = 1
+        name = "甲"
+        immutable = [f"token{i}" for i in range(anchor_kit.MAX_IMMUTABLE + 1)]
+        identity = []
+        mutable = []
+
+    text = anchor_kit.render_for_prompt([Payload()], [Payload.immutable[-1], "extra"], [])
+    assert Payload.immutable[-1] not in text
+    assert "extra" in text
 
 
 def test_no_anchor_still_instructs_self_consistency():

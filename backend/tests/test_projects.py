@@ -177,6 +177,38 @@ def test_storyboard_size_limit(alice):
     assert "上限" in response.json()["detail"]
 
 
+def test_character_references_owned_and_atomic(alice, bob):
+    own = alice.post('/api/v1/characters', json={'name': '项目引用角色'}).json()['id']
+    other = bob.post('/api/v1/characters', json={'name': '其他用户角色'}).json()['id']
+    valid = {'character_ids': [own], 'shots': [{'id': 1, 'character_ids': [own]}]}
+    created = alice.post('/api/v1/projects', json={'name': '角色绑定', 'storyboard': valid})
+    assert created.status_code == 201
+    project = created.json()
+    for invalid in ([other], [999999999], ['1'], [True]):
+        for storyboard in ({'character_ids': invalid}, {'shots': [{'character_ids': invalid}]}, {'plan': {'shots': [{'agent_shot': {'character_ids': invalid}}]}}):
+            assert alice.post('/api/v1/projects', json={'name': '无效', 'storyboard': storyboard}).status_code == 422
+            response = alice.put(f"/api/v1/projects/{project['id']}", json={'name': '不应保存', 'storyboard': storyboard})
+            assert response.status_code == 422
+            assert alice.get(f"/api/v1/projects/{project['id']}").json()['storyboard'] == valid
+            assert alice.get(f"/api/v1/projects/{project['id']}").json()['version'] == project['version']
+    assert alice.put(f"/api/v1/projects/{project['id']}", json={'storyboard': {'shots': [{'id': 1}], 'character_ids': None}}).status_code == 200
+
+
+def test_character_delete_before_project_save_rejected(alice):
+    character = alice.post('/api/v1/characters', json={'name': '已删除引用角色'}).json()['id']
+    project = alice.post('/api/v1/projects', json={'name': '并发删除项目'}).json()
+    assert alice.delete(f'/api/v1/characters/{character}').status_code == 204
+    assert alice.put(f"/api/v1/projects/{project['id']}", json={'storyboard': {'character_ids': [character]}}).status_code == 422
+    assert alice.post('/api/v1/projects', json={'name': '已删除', 'storyboard': {'character_ids': [character]}}).status_code == 422
+
+
+def test_planned_shot_reference_blocks_character_delete(alice):
+    character = alice.post('/api/v1/characters', json={'name': '计划镜头角色'}).json()['id']
+    storyboard = {'plan': {'shots': [{'agent_shot': {'character_ids': [character]}}]}}
+    assert alice.post('/api/v1/projects', json={'name': '计划引用', 'storyboard': storyboard}).status_code == 201
+    assert alice.delete(f'/api/v1/characters/{character}').status_code == 409
+
+
 def test_update_missing_project_is_404(alice):
     assert alice.put("/api/v1/projects/999999", json={"name": "x"}).status_code == 404
     assert alice.delete("/api/v1/projects/999999").status_code == 404

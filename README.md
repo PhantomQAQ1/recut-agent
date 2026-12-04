@@ -16,7 +16,7 @@ AIGC 视频分镜与提示词工作台：把一句创意变成可直接投喂给
 - **逆向解析**：上传视频或图片 → 均匀抽帧 → 视觉模型反推视听语言
 - **角色资产库**：角色增删改查、标签体系、标签与角色联动、按标签筛选
 - **导出**：Markdown / CSV 即时下载；剪映草稿（占位图 + 文字轨，实验性）
-- **账号体系**：HttpOnly Cookie 会话、失败锁定、记住我、项目归属与自动保存
+- **账号体系**：普通用户自助注册、HttpOnly Cookie 会话、失败锁定、记住我、项目归属与自动保存
 
 ## 技术栈
 
@@ -88,7 +88,7 @@ cd ..\frontend
 ```
 GET    /api/health
 
-POST   /api/v1/auth/login | /logout | /password
+POST   /api/v1/auth/register | /login | /logout | /password
 GET    /api/v1/auth/me
 
 GET    /api/v1/projects                 POST   /api/v1/projects
@@ -181,10 +181,20 @@ SQLite 数据库与用户上传的参考首帧都写在容器文件系统里，*
 - 换外部数据库（如 RDS / Neon / Supabase），把 `APP_DB_URL` 指过去，图片换对象存储
 - 换带持久卷的平台（Fly.io 卷、自有 VPS 挂目录）
 
+## 响应式与移动端
+
+页面同时适配桌面与手机，无需单独的移动端部署。
+
+- **≥1280px**：与历史版本逐像素一致（有自动回归脚本把关）。
+- **768–1023px**：左栏收为抽屉（顶栏汉堡），故事板单列。
+- **≤767px**：单列布局 + 左侧抽屉 + 底部「打开创作面板」主按钮；触屏上原本只靠 `:hover` 出现的操作（角色编辑/删除、首帧上传、标签编辑）改为常显；弹窗改为底部弹层并适配 `dvh`；顶栏与底部按钮适配刘海安全区。
+
+响应式规则集中在新文件 `frontend/src/responsive.css`（514 行），组件样式统一收敛在 `frontend/src/style.css`。设计说明与验收数据见 [docs/mobile-adaptation-report.md](docs/mobile-adaptation-report.md)。
+
 ## 已知限制
 
 - 数据库为单机 SQLite，`uvicorn --workers > 1` 不可用；多实例部署需换 PostgreSQL
-- 账号仅支持管理员用 CLI 创建，找回密码 / 邮箱验证尚未实现
+- 首次部署需先初始化管理员；之后可在登录界面注册普通账号。邮箱验证与找回密码尚未实现
 - 造型一致性字段预留但暂未接入真实比对算法
 - **剪映草稿是实验性输出**：格式未公开且随版本变化，生成的 zip 里另附 `shots.md` / `shots.csv` 作为兜底
 

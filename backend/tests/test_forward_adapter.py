@@ -74,3 +74,26 @@ def test_agent_plan_without_key_is_marked_demo(monkeypatch):
     # 展开时用的卡片必须与计划索引一一对应
     assert [item.index for item in plan.shots] == list(range(1, len(plan.shots) + 1))
     assert all(item.agent_shot.id == item.index for item in plan.shots)
+
+
+def test_agent_plan_keeps_structured_character_and_project_extra(monkeypatch):
+    class NoKey:
+        llm_ready = False
+        llm_api_key = None
+        llm_base_url = 'https://example.invalid/v1'
+        llm_model = 'stub-model'
+        request_timeout = 5.0
+
+    monkeypatch.setattr(forward_adapter, 'settings', NoKey())
+    plan, _ = asyncio.run(agent_plan(GenerateRequest(
+        idea='一个人在便利店发现收银员是未来的自己', style='搞笑反转', model='可灵 Kling',
+        anchors=['golden circlet', 'TASK_MARKER'],
+        character_anchors=[{'character_id': 1, 'name': '主角', 'immutable': ['golden circlet']}],
+    )))
+    for item in plan.shots:
+        shot = item.agent_shot
+        assert shot is not None
+        assert 'golden circlet' in shot.prompt and 'TASK_MARKER' in shot.prompt
+        assert 'golden circlet' in shot.runwayPrompt and 'TASK_MARKER' in shot.runwayPrompt
+        for text in shot.platform_prompts.values():
+            assert 'TASK_MARKER' in text

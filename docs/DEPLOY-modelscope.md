@@ -298,4 +298,37 @@ if __name__ == "__main__":
 | 上传 | `backend/uploads/` | `/mnt/workspace/uploads/` |
 | 前端 | Vite dev server 5173，代理到 8000 | 由 FastAPI 直接从 `frontend/dist` 提供 |
 | Cookie Secure | `false`（http） | `true`（https） |
+
+---
+
+## 9. 移动端访问（2026-12 适配后）
+
+页面本身已做响应式，**不需要为手机单独部署**：同一个 7860 端口的地址，手机浏览器直接打开即可。
+
+| 断点 | 形态 |
+|---|---|
+| ≥1600px | 大屏三栏（左 260，右侧素材面板） |
+| 1280–1599px | 桌面默认，与历史版本完全一致 |
+| 1024–1279px | 左栏收窄到 235px |
+| 768–1023px | 左栏变抽屉（顶栏汉堡打开），故事板强制单列 |
+| ≤767px | 单列 + 抽屉 + 底部「打开创作面板」主按钮 |
+
+### 上线后请确认这几点
+
+1. **手机上能创作**：点左上角汉堡 → 抽屉里应有「剧情梗概 / 二创风格 / 正向生成·逆向拆解 / 生成分镜脚本」。
+2. **无横向滚动**：任意页面左右拖不动；镜头计划（两阶段生成时出现）在手机上应为竖向卡片而非被截断的表格。
+3. **触屏可操作**：角色卡的编辑/删除、镜头卡的首帧上传、标签的编辑，在手机上应当**直接可见**（原先只在鼠标悬停时出现）。
+4. **弹窗不被裁**：素材中心、登录、导出等弹窗应贴合底部弹出，且不被浏览器地址栏压住。
+5. **添加到主屏幕**：iOS Safari「分享 → 添加到主屏幕」、Android Chrome「安装应用」应当有图标和名称（`frontend/public/` 下的 favicon.svg / apple-touch-icon.png / manifest.webmanifest 已随构建产物发布）。
+
+### 已知短板：字体
+
+`frontend/src/style.css` 顶部仍有一行 `@import` 引 Google Fonts（DM Sans / DM Mono / Noto Sans SC）。创空间在国内访问 `fonts.googleapis.com` 常不可达，首屏会等这个请求超时（通常表现为「先白一下再出现文字」）。
+
+- 不影响功能，只影响首屏速度与字体颜值（回退到系统字体）。
+- 彻底解决需要自托管字体或换国内镜像；注意**直接删掉这行会让桌面端字体变化**，已在 [mobile-adaptation-report.md](mobile-adaptation-report.md) §6 记录。
+
+### 创空间 iframe 内嵌
+
+`backend/main.py` 未设置 `X-Frame-Options` / CSP `frame-ancestors`，因此被平台页面内嵌时不会被拦。若之后要加安全响应头，记得给 `frame-ancestors` 放行 `*.modelscope.cn`，否则创空间预览会白屏。
 | 建号 | `python -m scripts.manage_user` | `AUTH_BOOTSTRAP_*` 环境变量 |

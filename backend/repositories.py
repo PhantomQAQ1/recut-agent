@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import Any
 
 import db
-from errors import ConflictError, VersionConflictError
+from errors import ConflictError, ValidationRejected, VersionConflictError
 
 
 @dataclass(frozen=True)
@@ -145,6 +145,47 @@ def create_user(
     user = get_user(user_id)
     assert user is not None
     return user
+
+
+def create_initial_or_registered_user(
+    *, email: str, password_hash: str, display_name: str, setup: bool
+) -> User:
+    """Serialize the initialization check and insertion across SQLite connections."""
+    normalized = normalize_email(email)
+    now = db.now_iso()
+    try:
+        with db.transaction() as conn:
+            initialized = conn.execute("SELECT 1 FROM users LIMIT 1").fetchone() is not None
+            if setup and initialized:
+                raise ConflictError("系统已初始化，无法再次创建管理员")
+            if not setup and not initialized:
+                raise ConflictError("请先完成管理员初始化")
+            cursor = conn.execute(
+                """INSERT INTO users (email, password_hash, display_name, role, status,
+                                      failed_attempts, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, 'active', 0, ?, ?)""",
+                (normalized, password_hash, display_name, "admin" if setup else "member", now, now),
+            )
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (cursor.lastrowid,)).fetchone()
+            return _user_from_row(row)
+    except Exception as exc:
+        if "UNIQUE constraint failed: users.email" in str(exc):
+            raise ConflictError(f"邮箱 {normalized} 已存在") from exc
+        raise
+
+
+def consume_registration_attempt(ip: str, *, limit: int = 10, minutes: int = 15) -> bool:
+    """Atomically admit at most limit registration attempts per IP per window."""
+    with db.transaction() as conn:
+        cutoff = db.in_minutes(-minutes)
+        conn.execute("DELETE FROM registration_attempts WHERE created_at < ?", (cutoff,))
+        count = conn.execute(
+            "SELECT COUNT(*) FROM registration_attempts WHERE ip = ?", (ip,)
+        ).fetchone()[0]
+        if count >= limit:
+            return False
+        conn.execute("INSERT INTO registration_attempts (ip, created_at) VALUES (?, ?)", (ip, db.now_iso()))
+        return True
 
 
 def get_user(user_id: int) -> User | None:
@@ -390,10 +431,43 @@ def session_info(digest: str) -> dict[str, Any] | None:
 # --------------------------------------------------------------------------- #
 
 
+def _validate_character_references(conn, user_id: int, storyboard: dict[str, Any]) -> None:
+    """验证项目及镜头绑定；缺失或 null 代表旧格式的未绑定。"""
+    ids: set[int] = set()
+
+    def collect(value: Any) -> None:
+        if value is None:
+            return
+        if not isinstance(value, list) or any(type(item) is not int or item <= 0 for item in value):
+            raise ValidationRejected("角色绑定格式无效")
+        ids.update(value)
+
+    collect(storyboard.get("character_ids"))
+    shots = storyboard.get("shots")
+    if shots is not None:
+        if not isinstance(shots, list):
+            raise ValidationRejected("项目镜头格式无效")
+        for shot in shots:
+            if not isinstance(shot, dict):
+                raise ValidationRejected("项目镜头格式无效")
+            collect(shot.get("character_ids"))
+    plan = storyboard.get("plan")
+    if isinstance(plan, dict) and isinstance(plan.get("shots"), list):
+        for shot in plan["shots"]:
+            if isinstance(shot, dict) and isinstance(shot.get("agent_shot"), dict):
+                collect(shot["agent_shot"].get("character_ids"))
+    for character_id in ids:
+        if conn.execute(
+            "SELECT 1 FROM characters WHERE id = ? AND user_id = ?", (character_id, user_id)
+        ).fetchone() is None:
+            raise ValidationRejected("角色不存在或不属于当前用户")
+
+
 def create_project(user_id: int, name: str, storyboard: dict[str, Any] | None = None) -> Project:
     now = db.now_iso()
     payload = json.dumps(storyboard or {}, ensure_ascii=False)
-    with db.connect() as conn:
+    with db.transaction() as conn:
+        _validate_character_references(conn, user_id, storyboard or {})
         cursor = conn.execute(
             """
             INSERT INTO projects (user_id, name, storyboard, created_at, updated_at)
@@ -459,7 +533,16 @@ def update_project(
         where += " AND version = ?"
         params.append(expected_version)
 
-    with db.connect() as conn:
+    with db.transaction() as conn:
+        current = conn.execute(
+            "SELECT version FROM projects WHERE id = ? AND user_id = ?", (project_id, user_id)
+        ).fetchone()
+        if current is None:
+            return None
+        if expected_version is not None and int(current["version"]) != expected_version:
+            raise VersionConflictError("该项目已被其他窗口修改，请刷新后重试", int(current["version"]))
+        if storyboard is not None:
+            _validate_character_references(conn, user_id, storyboard)
         cursor = conn.execute(f"UPDATE projects SET {', '.join(assignments)} {where}", params)
         if cursor.rowcount == 0:
             current = conn.execute(

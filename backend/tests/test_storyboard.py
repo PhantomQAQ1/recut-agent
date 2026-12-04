@@ -187,6 +187,23 @@ def test_analyze_frames_sends_every_frame_and_returns_shots():
     assert images[0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
 
 
+def test_analyze_frames_deterministically_completes_both_prompt_anchors():
+    payload = json.loads(json.dumps(VALID_PAYLOAD, ensure_ascii=False))
+    payload["shots"][0]["prompt"] = "golden circlet，角色行走"
+    payload["shots"][0]["runwayPrompt"] = "brown fur, walking"
+    client = fake_client(json.dumps(payload, ensure_ascii=False))
+    shots = asyncio.run(vision.analyze_frames(
+        [b"one", b"two"], ["golden circlet", "brown fur", "golden circlet"],
+        "Runway", client=client,
+    ))
+    for shot in shots:
+        for text in (shot.prompt, shot.runwayPrompt):
+            assert text.count("golden circlet") == 1
+            assert text.count("brown fur") == 1
+    assert "角色行走" in shots[0].prompt
+    assert "walking" in shots[0].runwayPrompt
+
+
 def test_analyze_frames_rejects_empty_frames():
     with pytest.raises(UpstreamError):
         asyncio.run(vision.analyze_frames([], [], "即梦 Jimeng"))

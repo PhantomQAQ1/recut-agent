@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 import unicodedata
@@ -179,7 +180,7 @@ def ensure_seeded(user_id: int) -> bool:
                 key = normalize_key(preset.name)
                 cursor = conn.execute(
                     """
-                    INSERT INTO tags (user_id, name, name_key, category, tone,
+                    INSERT OR IGNORE INTO tags (user_id, name, name_key, category, tone,
                                       prompt_token, lock_level, anchor_enabled,
                                       created_at, updated_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
@@ -409,6 +410,12 @@ def update_tag(
         )
         if cursor.rowcount == 0:
             return None
+        conn.execute(
+            """UPDATE characters SET version = version + 1, updated_at = ?
+               WHERE user_id = ? AND id IN
+                 (SELECT character_id FROM character_tags WHERE tag_id = ?)""",
+            (db.now_iso(), user_id, tag_id),
+        )
     return get_tag(user_id, tag_id)
 
 
@@ -440,27 +447,25 @@ def delete_tag(
     - `force=True`：只解绑关联，角色本身保留
     - `reassign_to=<id>`：先把关联迁到目标标签，再删本体
     """
-    tag = get_tag(user_id, tag_id)
-    if tag is None:
-        return False
-
-    used_by = tag_usage(user_id, tag_id)
-    if reassign_to is not None:
-        if reassign_to == tag_id:
-            raise ValidationRejected("不能把标签重定向到它自己")
-        target = get_tag(user_id, reassign_to)
-        if target is None:
-            raise ValidationRejected("目标标签不存在")
-        if target.category != tag.category:
-            raise ValidationRejected("只能在同分组之间重定向标签")
-    elif used_by and not force:
-        raise TagInUseError(
-            f"标签「{tag.name}」仍被 {len(used_by)} 个角色使用",
-            used_by,
-        )
-
     now = db.now_iso()
     with db.transaction() as conn:
+        tag = conn.execute("SELECT * FROM tags WHERE id = ? AND user_id = ?", (tag_id, user_id)).fetchone()
+        if tag is None:
+            return False
+        used_by = [dict(row) for row in conn.execute(
+            "SELECT c.id, c.name FROM character_tags ct JOIN characters c ON c.id = ct.character_id WHERE ct.tag_id = ? AND c.user_id = ? ORDER BY c.name",
+            (tag_id, user_id),
+        )]
+        if reassign_to is not None:
+            if reassign_to == tag_id:
+                raise ValidationRejected("不能把标签重定向到它自己")
+            target = conn.execute("SELECT category FROM tags WHERE id = ? AND user_id = ?", (reassign_to, user_id)).fetchone()
+            if target is None:
+                raise ValidationRejected("目标标签不存在")
+            if target["category"] != tag["category"]:
+                raise ValidationRejected("只能在同分组之间重定向标签")
+        elif used_by and not force:
+            raise TagInUseError(f"标签「{tag['name']}」仍被 {len(used_by)} 个角色使用", used_by)
         character_ids = [
             int(row["character_id"])
             for row in conn.execute(
@@ -652,6 +657,7 @@ def update_character(
     prompt_anchor: str | None = None,
     tone: str | None = None,
     expected_version: int | None = None,
+    tag_ids: Sequence[int] | None = None,
 ) -> Character | None:
     assignments: list[str] = []
     values: list[Any] = []
@@ -675,7 +681,7 @@ def update_character(
             raise ValidationRejected(f"未知配色：{tone}")
         assignments.append("tone = ?")
         values.append(tone)
-    if not assignments:
+    if not assignments and tag_ids is None and expected_version is None:
         return get_character(user_id, character_id)
 
     assignments.extend(["version = version + 1", "updated_at = ?"])
@@ -688,6 +694,14 @@ def update_character(
         params.append(expected_version)
 
     with db.transaction() as conn:
+        current = conn.execute(
+            "SELECT version FROM characters WHERE id = ? AND user_id = ?", (character_id, user_id)
+        ).fetchone()
+        if current is None:
+            return None
+        if expected_version is not None and current["version"] != expected_version:
+            raise VersionConflictError("该角色已被其他窗口修改，请刷新后重试", int(current["version"]))
+        owned = _ensure_tags_owned(conn, user_id, tag_ids) if tag_ids is not None else None
         if name is not None:
             clash = conn.execute(
                 "SELECT id, name FROM characters WHERE user_id = ? AND name_key = ? AND id <> ?",
@@ -708,16 +722,59 @@ def update_character(
             raise VersionConflictError(
                 "该角色已被其他窗口修改，请刷新后重试", int(current["version"])
             )
+        if owned is not None:
+            conn.execute("DELETE FROM character_tags WHERE character_id = ?", (character_id,))
+            conn.executemany(
+                "INSERT INTO character_tags (character_id, tag_id, created_at) VALUES (?, ?, ?)",
+                [(character_id, tag_id, db.now_iso()) for tag_id in owned],
+            )
     return get_character(user_id, character_id)
 
 
 def delete_character(user_id: int, character_id: int) -> bool:
     with db.transaction() as conn:
-        cursor = conn.execute(
-            "DELETE FROM characters WHERE id = ? AND user_id = ?",
-            (character_id, user_id),
-        )
-        return cursor.rowcount > 0
+        exists = conn.execute(
+            "SELECT id FROM characters WHERE id = ? AND user_id = ?", (character_id, user_id)
+        ).fetchone()
+        if exists is None:
+            return False
+        used_by: list[dict[str, Any]] = []
+        for project in conn.execute(
+            "SELECT id, name, storyboard FROM projects WHERE user_id = ?", (user_id,)
+        ):
+            try:
+                doc = json.loads(project["storyboard"])
+                if not isinstance(doc, dict):
+                    raise ValueError("storyboard is not an object")
+            except (ValueError, TypeError):
+                raise ConflictError("项目故事板无法解析，不能确认角色引用，请先修复项目")
+            project_ids = doc.get("character_ids")
+            shots = doc.get("shots")
+            if project_ids is not None and not isinstance(project_ids, list):
+                raise ConflictError("项目角色绑定格式无效，不能确认角色引用")
+            if shots is not None and not isinstance(shots, list):
+                raise ConflictError("项目镜头格式无效，不能确认角色引用")
+            if character_id in (project_ids or []):
+                used_by.append({"project_id": project["id"], "project_name": project["name"], "scope": "project"})
+            for shot in shots or []:
+                if not isinstance(shot, dict) or (shot.get("character_ids") is not None and not isinstance(shot["character_ids"], list)):
+                    raise ConflictError("项目镜头角色绑定格式无效，不能确认角色引用")
+                if character_id in (shot.get("character_ids") or []):
+                    used_by.append({"project_id": project["id"], "project_name": project["name"], "scope": "shot", "shot_id": shot.get("id")})
+            plan = doc.get("plan")
+            if isinstance(plan, dict) and isinstance(plan.get("shots"), list):
+                for planned in plan["shots"]:
+                    agent_shot = planned.get("agent_shot") if isinstance(planned, dict) else None
+                    if isinstance(agent_shot, dict):
+                        ids = agent_shot.get("character_ids")
+                        if ids is not None and not isinstance(ids, list):
+                            raise ConflictError("项目规划角色绑定格式无效，不能确认角色引用")
+                        if character_id in (ids or []):
+                            used_by.append({"project_id": project["id"], "project_name": project["name"], "scope": "plan"})
+        if used_by:
+            raise TagInUseError("角色仍被项目或镜头引用，无法删除", used_by)
+        conn.execute("DELETE FROM characters WHERE id = ? AND user_id = ?", (character_id, user_id))
+        return True
 
 
 def add_character_tags(

@@ -67,6 +67,7 @@ class CharacterAnchor:
     identity: tuple[str, ...] = ()
     mutable: tuple[str, ...] = ()
     sources: tuple[TokenSource, ...] = field(default=())
+    is_project_extra: bool = False
 
     def public(self) -> dict[str, Any]:
         return {
@@ -179,7 +180,12 @@ def render_block(anchors: Sequence[CharacterAnchor]) -> str:
         return ""
 
     lines = [BLOCK_HEADER]
-    for anchor in usable[:MAX_CHARACTERS_PER_SHOT]:
+    project = [anchor for anchor in usable if anchor.is_project_extra]
+    characters = [anchor for anchor in usable if not anchor.is_project_extra]
+    for anchor in project + characters[:MAX_CHARACTERS_PER_SHOT]:
+        if anchor.is_project_extra:
+            lines.append(f"- 项目补充词：{', '.join(anchor.immutable)}")
+            continue
         lines.append(f"- 角色「{anchor.name}」")
         if anchor.identity:
             lines.append(f"  身份：{', '.join(anchor.identity)}")
@@ -193,7 +199,7 @@ def render_block(anchors: Sequence[CharacterAnchor]) -> str:
 
 def render_not_do(anchors: Sequence[CharacterAnchor]) -> str:
     """Not-Do 清单：把"不要改外观"写成显式否定，模型对否定句更敏感。"""
-    names = [anchor.name for anchor in anchors if anchor.immutable]
+    names = [anchor.name for anchor in anchors if anchor.immutable and not anchor.is_project_extra]
     if not names:
         return ""
     joined = "、".join(names[:MAX_CHARACTERS_PER_SHOT])
@@ -213,16 +219,15 @@ def anchor_tokens(anchors: Sequence[CharacterAnchor]) -> list[str]:
 
 
 def select_for_shot(
-    anchors: Sequence[CharacterAnchor], character_ids: Sequence[int]
+    anchors: Sequence[CharacterAnchor], character_ids: Sequence[int] | None
 ) -> list[CharacterAnchor]:
     """按镜头绑定过滤锚点——这是解决"展开某一镜却混入别的角色"的关键一步。
 
-    绑定为空时返回全部（项目级兜底）：老项目没有 `character_ids`，
-    此时退回 v1 的项目级注入行为，不能让它们一下子失去全部锚点。
+    缺失绑定（None）继承项目级锚点；显式空列表表示没有角色。
     """
-    ids = [int(item) for item in character_ids]
-    if not ids:
+    if character_ids is None:
         return list(anchors)
+    ids = [int(item) for item in character_ids]
     order = {cid: index for index, cid in enumerate(ids)}
     picked = [anchor for anchor in anchors if anchor.character_id in order]
     picked.sort(key=lambda anchor: order[anchor.character_id])
@@ -270,15 +275,34 @@ def from_flat(tokens: Sequence[str]) -> list[CharacterAnchor]:
 
 
 def resolve(
-    structured: Sequence[Any], flat: Sequence[str], character_ids: Sequence[int] = ()
+    structured: Sequence[Any], flat: Sequence[str], character_ids: Sequence[int] | None = None
 ) -> list[CharacterAnchor]:
-    """统一入口：结构化优先，为空才回退扁平，最后按镜头绑定过滤。"""
-    anchors = from_payload(structured) or from_flat(flat)
-    return select_for_shot(anchors, character_ids)
+    """合并项目补充词与人物锚点，按镜头绑定筛选人物。
+
+    flat 可能包含所有角色的三层词：先基于完整角色集排除这些词，
+    再筛选镜头角色，防止未绑定角色泄漏或可变状态变成固定词。
+    无结构化角色时沿用旧的匿名角色及镜头绑定语义。
+    """
+    anchors = from_payload(structured)
+    if not structured:
+        return select_for_shot(from_flat(flat), character_ids)
+    # 使用截断前的原始词，避免超过各层上限的角色词被误认作项目补充词。
+    known = {
+        assets_repo.normalize_key(token.strip())
+        for item in structured
+        for level in ("immutable", "identity", "mutable")
+        for token in (getattr(item, level, None) or [])
+        if token.strip()
+    }
+    extras = [token for token in _dedupe(flat) if assets_repo.normalize_key(token) not in known]
+    selected = select_for_shot(anchors, character_ids)
+    if extras:
+        selected.append(CharacterAnchor(character_id=0, name="项目补充词", immutable=tuple(extras), is_project_extra=True))
+    return selected
 
 
 def render_for_prompt(
-    structured: Sequence[Any], flat: Sequence[str], character_ids: Sequence[int] = ()
+    structured: Sequence[Any], flat: Sequence[str], character_ids: Sequence[int] | None = None
 ) -> str:
     """直接产出可拼进提示词的锚点段落（锚点块 + Not-Do）。
 
@@ -287,6 +311,8 @@ def render_for_prompt(
     """
     anchors = resolve(structured, flat, character_ids)
     if not anchors:
+        if character_ids is not None:
+            return ""
         return (
             "【人物锚点 · 不得改写】\n"
             "- 用户未提供人物锚点：请自行提炼 1-2 个核心外观特征，"

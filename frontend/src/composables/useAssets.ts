@@ -65,6 +65,7 @@ export type CharacterPayload = {
   prompt_anchor?: string
   tone?: Tone
   expected_version?: number
+  tag_ids?: number[]
 }
 
 export const CATEGORY_ORDER: TagCategory[] = [

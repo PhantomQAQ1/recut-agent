@@ -16,10 +16,10 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   close: []
-  export: [format: 'md' | 'csv' | 'jianying']
+  export: [format: 'md' | 'csv' | 'jianying' | 'overseas']
 }>()
 
-type Format = 'md' | 'csv' | 'jianying'
+type Format = 'md' | 'csv' | 'jianying' | 'overseas'
 const format = ref<Format>('md')
 const force = ref(false)
 
@@ -27,6 +27,7 @@ const OPTIONS: { value: Format; label: string; hint: string }[] = [
   { value: 'md', label: 'Markdown', hint: '一镜一节，含中英提示词，适合交付文档' },
   { value: 'csv', label: 'CSV', hint: '表格版，Excel 直接打开，适合排期与对接' },
   { value: 'jianying', label: '剪映草稿', hint: '占位图 + 文字轨的实验性草稿（zip）' },
+  { value: 'overseas', label: '海外创作素材包', hint: '双语分镜、角色信息与参考图（zip）' },
 ]
 
 const issues = computed(() => validateShots(props.shots))

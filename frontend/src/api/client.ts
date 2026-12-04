@@ -14,7 +14,7 @@ export class ApiError extends Error {
 }
 
 /** 这些路径上的 401 是"预期结果"（未登录 / 密码错误），不该触发重新登录弹窗。 */
-const AUTH_PATHS = ['/api/v1/auth/login', '/api/v1/auth/me', '/api/v1/auth/logout']
+const AUTH_PATHS = ['/api/v1/auth/login', '/api/v1/auth/register', '/api/v1/auth/me', '/api/v1/auth/logout']
 
 let onUnauthorized: (() => void) | null = null
 
