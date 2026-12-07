@@ -46,7 +46,7 @@ const consistency = (value: number | null) =>
     </div>
 
     <div class="character-tags">
-      <span v-for="tag in character.tags" :key="tag.id" class="tag-chip" :class="`t-${tag.tone}`">
+      <span v-for="tag in character.tags" :key="tag.id" class="tag-chip">
         {{ tag.name }}
         <button
           class="chip-remove"

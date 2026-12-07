@@ -249,6 +249,30 @@ def test_canvas_references_owned_url_normalized_and_atomic(alice, bob):
     assert alice.post('/api/v1/projects', json={'name': '空引用', 'storyboard': board(None, None)}).status_code == 201
 
 
+def test_canvas_save_behind_modelscope_proxy(alice, monkeypatch):
+    import deps
+    from config import load_settings
+
+    public_origin = 'https://phantomcatqaq-recut-agent.ms.show'
+    monkeypatch.setenv('APP_ALLOWED_ORIGINS', public_origin)
+    monkeypatch.setattr(deps, 'settings', load_settings())
+    project = alice.post('/api/v1/projects', json={'name': '创空间画布保存'}).json()
+    path = f"/api/v1/projects/{project['id']}"
+    canvas = {
+        'nodes': [{'id': 'a', 'type': 'shot', 'x': 45, 'y': 90}, {'id': 'b', 'type': 'reference'}],
+        'edges': [{'id': 'a-b', 'source': 'a', 'target': 'b'}],
+    }
+    payload = {'expected_version': project['version'], 'storyboard': {'canvas': canvas}}
+    proxy_headers = {'X-Forwarded-Proto': 'https', 'X-Forwarded-Host': 'phantomcatqaq-recut-agent.ms.show'}
+    response = alice.put(path, headers={**proxy_headers, 'Origin': public_origin}, json=payload)
+    assert response.status_code == 200, response.text
+    assert alice.get(path).json()['storyboard']['canvas'] == canvas
+
+    response = alice.put(path, headers={**proxy_headers, 'Origin': 'https://other-space.ms.show'}, json={'name': '不应保存'})
+    assert response.status_code == 403
+    assert alice.get(path).json()['name'] == project['name']
+
+
 def test_canvas_character_reference_blocks_deletion(alice):
     character = alice.post('/api/v1/characters', json={'name': '画布删除保护'}).json()['id']
     storyboard = {'canvas': {'nodes': [{'id': 'canvas-node', 'characterId': character}], 'edges': []}}

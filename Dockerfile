@@ -39,6 +39,8 @@ WORKDIR /app/backend
 
 # 创空间固定使用 7860；PORT 可覆盖，方便本机跑别的端口
 ENV PORT=7860
+# 创空间的公开来源由部署侧显式指定，其他域名通过同名环境变量覆盖。
+ENV APP_ALLOWED_ORIGINS=https://phantomcatqaq-recut-agent.ms.show,http://localhost:5173,http://127.0.0.1:5173
 EXPOSE 7860
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \

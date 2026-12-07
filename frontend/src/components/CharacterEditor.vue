@@ -184,7 +184,8 @@ async function addTag() {
                 :key="tag.id"
                 type="button"
                 class="tag-chip"
-                :class="[`t-${tag.tone}`, { active: selected.includes(tag.id) }]"
+                :class="{ active: selected.includes(tag.id) }"
+                :aria-pressed="selected.includes(tag.id)"
                 @click="toggle(tag.id)"
               >
                 {{ tag.name }}

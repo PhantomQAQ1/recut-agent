@@ -65,6 +65,34 @@ html { scrollbar-gutter: stable; }
 
 .asset-search input:focus-visible { outline: none; }
 
+/* Let the toolbar reflow before its controls get squeezed. */
+.board-toolbar {
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.board-toolbar .toolbar-label { min-width: 0; }
+
+.board-toolbar .view-switch {
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  gap: 3px;
+  min-width: 0;
+  max-width: 100%;
+  margin: 0 0 0 auto;
+}
+
+.board-toolbar .view-switch > button {
+  flex: none;
+  min-height: 32px;
+  padding: 4px 9px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.board-toolbar .view-switch > button:hover { color: var(--ui-text); }
+.board-toolbar .view-switch > button.selected { color: var(--ui-focus); }
+
 @media (forced-colors: active) {
   :root { --ui-focus: Highlight; }
   .asset-search:focus-within { outline: 2px solid Highlight; }

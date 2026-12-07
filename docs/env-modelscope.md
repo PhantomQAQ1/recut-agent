@@ -30,7 +30,7 @@
 | `REVERSE_ENGINE` | `builtin` | 先保持默认。`mcp` 是逐镜证据式分析，更准但每镜一次视觉调用，吃配额快 |
 | `REVERSE_MAX_SHOTS` | `8` | 只在 `REVERSE_ENGINE=mcp` 时生效 |
 | `MAX_UPLOAD_MB` | `200` | 默认 50。你之前两次逆向失败就是素材超 50MB；上传是流式落盘，改大不占内存 |
-| `APP_ALLOWED_ORIGINS` | `https://your-space.ms.show` | 反向代理部署应填浏览器访问的公开来源；多个来源逗号分隔，配置替换默认列表 |
+| `APP_ALLOWED_ORIGINS` | `https://phantomcatqaq-recut-agent.ms.show` | 镜像已包含本站域名。如果创空间已有同名变量，请核对它也包含这个域名。多个来源用逗号分隔，不含路径 |
 
 ## 四、**不要**单独设置的变量（陷阱）
 
@@ -53,6 +53,7 @@ VISION_MODEL=Qwen/Qwen3.5-35B-A3B
 APP_DB_URL=sqlite:////mnt/workspace/data/recut.db
 APP_UPLOAD_DIR=/mnt/workspace/uploads
 APP_COOKIE_SECURE=true
+APP_ALLOWED_ORIGINS=https://phantomcatqaq-recut-agent.ms.show
 
 REVERSE_ENGINE=builtin
 REVERSE_MAX_SHOTS=8
@@ -79,6 +80,7 @@ MAX_UPLOAD_MB=200
     { "name": "APP_DB_URL", "value": "sqlite:////mnt/workspace/data/recut.db" },
     { "name": "APP_UPLOAD_DIR", "value": "/mnt/workspace/uploads" },
     { "name": "APP_COOKIE_SECURE", "value": "true" },
+    { "name": "APP_ALLOWED_ORIGINS", "value": "https://phantomcatqaq-recut-agent.ms.show" },
     { "name": "REVERSE_ENGINE", "value": "builtin" },
     { "name": "REVERSE_MAX_SHOTS", "value": "8" },
     { "name": "MAX_UPLOAD_MB", "value": "200" }

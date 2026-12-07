@@ -12,9 +12,13 @@ const shots = Array.from({ length: 24 }, (_, index) => ({
   title: `雨夜分镜 ${index + 1}`, description: '雨水沿着屋檐落下，灯光映在石板路上。',
   prompt: '', runwayPrompt: '', edit: '', palette: '', scene: 'lantern',
 }))
+const tags = ['amber', 'violet', 'rose'].map((tone, index) => ({
+  id: index + 1, name: `设定 ${index + 1}`, category: 'appearance', tone,
+  prompt_token: 'traveler', lock_level: 'identity', anchor_enabled: index === 0, usage_count: 1,
+}))
 const characters = Array.from({ length: 24 }, (_, index) => ({
   id: index + 1, name: `角色 ${index + 1}`, role_label: '旅人', description: '雨夜故事中的角色',
-  consistency: null, prompt_anchor: '', tone: 'neutral', version: 1, tags: [], created_at: '', updated_at: '',
+  consistency: null, prompt_anchor: '', tone: 'neutral', version: 1, tags: index === 0 ? tags : [], created_at: '', updated_at: '',
 }))
 
 test.use({ launchOptions: { ignoreDefaultArgs: ['--hide-scrollbars'] } })
@@ -43,7 +47,7 @@ test('溢出内容使用暗色主题，打开和关闭资产中心保持布局',
     if (path === '/api/v1/projects') return route.fulfill({ json: { projects: Array.from({ length: 24 }, (_, index) => ({ id: index + 1, name: index ? `分镜项目 ${index + 1}` : '雨夜分镜', version: 1 })) } })
     if (path === '/api/v1/projects/1') return route.fulfill({ json: { id: 1, name: '雨夜分镜', version: 1, storyboard: { shots, style: '燃向踩点', model: '即梦 Jimeng', idea: '雨夜中的灯火，沿着街巷一路延伸。\n'.repeat(24), character_ids: [], extras: [], canvas: { nodes: [{ id: 'reference-1', type: 'reference', x: 22, y: 60, title: '雨夜参考图', metadata: '' }, ...shots.map((shot, index) => ({ id: `shot-${shot.id}`, type: 'shot', shotId: shot.id, x: 600 + (index % 4) * 250, y: Math.floor(index / 4) * 200, title: `第 ${shot.id} 镜`, metadata: '' }))], edges: [], viewport: { x: 0, y: 0, zoom: 1 } } } } })
     if (path === '/api/v1/characters') return route.fulfill({ json: characters })
-    if (path === '/api/v1/tags') return route.fulfill({ json: [] })
+    if (path === '/api/v1/tags') return route.fulfill({ json: tags })
     if (path.endsWith('/references')) {
       const id = Number(path.split('/')[4])
       return route.fulfill({ json: Array.from({ length: 2 }, (_, index) => ({ upload_id: id * 2 + index })) })
@@ -57,6 +61,19 @@ test('溢出内容使用暗色主题，打开和关闭资产中心保持布局',
   if (!address || typeof address === 'string') throw new Error('Vite server address unavailable')
   await page.goto(`http://127.0.0.1:${address.port}/`)
   await expect(page.getByLabel('项目标题')).toHaveValue('雨夜分镜')
+
+  if (!baseline) {
+    const switches = page.getByRole('group', { name: '工作区视图' })
+    for (const name of ['分镜工作台', '关系画布', '卡片', '列表']) {
+      const button = switches.getByRole('button', { name, exact: true })
+      await expect(button).toBeInViewport()
+      await expect(button).toHaveCSS('white-space', 'nowrap')
+      await expect(button).toHaveCSS('min-height', '32px')
+    }
+    await switches.getByRole('button', { name: '列表', exact: true }).click()
+    await expect(switches.getByRole('button', { name: '列表', pressed: true })).toBeVisible()
+    await switches.getByRole('button', { name: '卡片', exact: true }).click()
+  }
 
   const strip = page.getByRole('navigation', { name: '镜头导航' })
   await expect.poll(() => strip.evaluate(el => el.scrollWidth - el.clientWidth)).toBeGreaterThan(0)
@@ -80,6 +97,24 @@ test('溢出内容使用暗色主题，打开和关闭资产中心保持布局',
   const before = await topbar.boundingBox()
   await page.getByRole('button', { name: '资产与灵感' }).click()
   const center = page.getByRole('dialog', { name: '资产与灵感' })
+  if (!baseline) {
+    const cloud = center.locator('.tag-section .tag-chip')
+    const card = center.locator('.character-tags .tag-chip')
+    for (const chips of [cloud, card]) {
+      await expect(chips).toHaveCount(3)
+      for (const chip of await chips.all()) {
+        await expect(chip).toHaveCSS('background-color', 'rgb(23, 32, 46)')
+        await expect(chip).toHaveCSS('color', 'rgb(203, 213, 225)')
+      }
+    }
+    const tag = cloud.first()
+    await tag.press('Enter')
+    await expect(tag).toHaveAttribute('aria-pressed', 'true')
+    await expect(tag).toHaveCSS('background-color', 'rgb(51, 65, 85)')
+    await tag.press('Enter')
+    await expect(tag).toHaveAttribute('aria-pressed', 'false')
+    await page.mouse.move(0, 0)
+  }
   const list = center.locator('.asset-center-body')
   await expect.poll(() => list.evaluate(el => el.scrollHeight - el.clientHeight)).toBeGreaterThan(0)
   if (imageDir) {

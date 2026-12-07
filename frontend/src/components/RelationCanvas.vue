@@ -50,60 +50,164 @@ const ICONS: Record<string, string[]> = {
 const NODE_ICON: Record<RelationNodeType, string> = { shot: 'film', 'first-frame': 'first', 'last-frame': 'last', 'key-frame': 'sparkle', reference: 'image', 'character-views': 'user' }
 const addTypes: RelationNodeType[] = ['first-frame', 'last-frame', 'key-frame', 'reference', 'character-views']
 
-let gesture: { kind: 'node' | 'pan'; id?: string; pointer: number; startX: number; startY: number; x: number; y: number; moved: boolean } | null = null
+type Gesture = { pointer: number; startX: number; startY: number; moved: boolean } & (
+  | { kind: 'node'; id: string; x: number; y: number; zoom: number }
+  | { kind: 'pan'; x: number; y: number }
+  | { kind: 'link'; id: string }
+)
+let gesture: Gesture | null = null
+let suppressClick = false
+const linkPreview = ref<{ source: string; x: number; y: number; target: string | null } | null>(null)
 function add(type: RelationNodeType) {
   const rect = stage.value?.getBoundingClientRect()
   const v = state.value.viewport
   state.value.nodes.push({ id: uid(), type, x: ((rect?.width ?? 500) / 2 - v.x) / v.zoom - width / 2, y: ((rect?.height ?? 400) / 2 - v.y) / v.zoom - (labelHeight + height) / 2, title: labels[type], metadata: '' })
   publish()
 }
-function begin(event: PointerEvent, kind: 'node' | 'pan', node?: RelationNode) {
-  if (event.button !== 0 || gesture) return
-  if (kind === 'node' && node) selected.value = node.id
-  gesture = { kind, id: node?.id, pointer: event.pointerId, startX: event.clientX, startY: event.clientY, x: kind === 'node' ? node!.x : state.value.viewport.x, y: kind === 'node' ? node!.y : state.value.viewport.y, moved: false }
+function begin(event: PointerEvent, kind: 'pan'): void
+function begin(event: PointerEvent, kind: 'node' | 'link', node: RelationNode): void
+function begin(event: PointerEvent, kind: Gesture['kind'], node?: RelationNode) {
+  if (event.button !== 0 || !event.isPrimary || gesture) return
+  const start = { pointer: event.pointerId, startX: event.clientX, startY: event.clientY, moved: false }
+  const { x, y, zoom } = state.value.viewport
+  if (kind === 'pan') gesture = { ...start, kind, x, y }
+  else if (node) gesture = kind === 'node'
+    ? { ...start, kind, id: node.id, x: node.x, y: node.y, zoom }
+    : { ...start, kind, id: node.id }
   window.addEventListener('pointermove', move)
   window.addEventListener('pointerup', end)
-  window.addEventListener('pointercancel', cancel)
+  window.addEventListener('pointercancel', cancelPointer)
+  window.addEventListener('blur', cancelGesture)
+}
+function canConnect(source: string, target: string): boolean {
+  return source !== target && !!nodeById(source) && !!nodeById(target)
+    && !state.value.edges.some(e => e.source === source && e.target === target)
+}
+function inputAt(event: PointerEvent, source: string) {
+  // Pointer capture keeps the gesture on the canvas. Hit-test the actual drop coordinates.
+  const port = document.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>('[data-input-for]')
+  const id = port?.dataset.inputFor
+  return port && stage.value?.contains(port) && id && canConnect(source, id) ? id : null
 }
 function move(event: PointerEvent) {
-  if (!gesture || event.pointerId !== gesture.pointer) return
-  const dx = event.clientX - gesture.startX, dy = event.clientY - gesture.startY
-  if (Math.abs(dx) + Math.abs(dy) > 3) gesture.moved = true
-  if (gesture.kind === 'pan') { state.value.viewport.x = gesture.x + dx; state.value.viewport.y = gesture.y + dy }
-  else { const node = nodeById(gesture.id!); if (node) { node.x = gesture.x + dx / state.value.viewport.zoom; node.y = gesture.y + dy / state.value.viewport.zoom } }
-}
-function cleanup() { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', end); window.removeEventListener('pointercancel', cancel) }
-function end(event: PointerEvent) {
-  if (!gesture || event.pointerId !== gesture.pointer) return
-  const previous = gesture; gesture = null; cleanup()
-  if (previous.moved) {
-    if (previous.kind === 'pan') { const viewport = { ...state.value.viewport }; state.value = clone(props.modelValue); state.value.viewport = viewport; emit('viewport-change', viewport) }
-    else {
-      const position = nodeById(previous.id!)
-      const latest = clone(props.modelValue)
-      const node = latest.nodes.find(item => item.id === previous.id)
-      if (node && position) { node.x = position.x; node.y = position.y; state.value = latest; publish() }
-      else state.value = latest
+  const current = gesture
+  if (!current || event.pointerId !== current.pointer) return
+  const dx = event.clientX - current.startX, dy = event.clientY - current.startY
+  if (!current.moved) {
+    if (Math.hypot(dx, dy) <= 4) return
+    current.moved = true
+    stage.value?.setPointerCapture(event.pointerId)
+    if (current.kind === 'link') connecting.value = null
+  }
+  if (current.kind === 'pan') {
+    state.value.viewport.x = current.x + dx
+    state.value.viewport.y = current.y + dy
+  } else if (current.kind === 'node') {
+    const node = nodeById(current.id)
+    if (node) {
+      node.x = current.x + dx / current.zoom
+      node.y = current.y + dy / current.zoom
     }
   } else {
-    state.value = clone(props.modelValue)
-    if (previous.kind === 'pan') { selected.value = null; connecting.value = null }
+    const rect = stage.value?.getBoundingClientRect()
+    if (!rect) return
+    const { x, y, zoom } = state.value.viewport
+    linkPreview.value = {
+      source: current.id,
+      x: (event.clientX - rect.left - x) / zoom,
+      y: (event.clientY - rect.top - y) / zoom,
+      target: inputAt(event, current.id),
+    }
   }
 }
-function cancel(event: PointerEvent) { if (gesture && event.pointerId === gesture.pointer) { gesture = null; cleanup(); state.value = clone(props.modelValue) } }
-onBeforeUnmount(() => { cleanup(); window.removeEventListener('keydown', onKey) })
-onMounted(() => window.addEventListener('keydown', onKey))
-function onKey(event: KeyboardEvent) { if (event.key === 'Escape' && connecting.value) { connecting.value = null } }
-function connect(id: string) {
-  if (!connecting.value) { connecting.value = id; return }
-  const source = connecting.value; connecting.value = null
-  if (source !== id && !state.value.edges.some(e => e.source === source && e.target === id)) { state.value.edges.push({ id: uid(), source, target: id }); publish() }
+function clearGesture() {
+  const previous = gesture
+  gesture = null
+  linkPreview.value = null
+  window.removeEventListener('pointermove', move)
+  window.removeEventListener('pointerup', end)
+  window.removeEventListener('pointercancel', cancelPointer)
+  window.removeEventListener('blur', cancelGesture)
+  if (previous && stage.value?.hasPointerCapture(previous.pointer)) stage.value.releasePointerCapture(previous.pointer)
 }
-function onNodeClick(node: RelationNode) { if (connecting.value && connecting.value !== node.id) connect(node.id) }
+function end(event: PointerEvent) {
+  const previous = gesture
+  if (!previous || event.pointerId !== previous.pointer) return
+  if (previous.moved) move(event)
+  const viewport = { ...state.value.viewport }
+  const position = previous.kind === 'node' ? nodeById(previous.id) : undefined
+  const target = previous.kind === 'link' ? linkPreview.value?.target : null
+  clearGesture()
+  state.value = clone(props.modelValue)
+  if (!previous.moved) {
+    if (previous.kind === 'pan') { selected.value = null; connecting.value = null }
+    return
+  }
+  suppressClick = true
+  if (previous.kind === 'pan') {
+    state.value.viewport = viewport
+    emit('viewport-change', viewport)
+  } else if (previous.kind === 'node') {
+    const node = nodeById(previous.id)
+    if (node && position) {
+      selected.value = node.id
+      if (node.x !== position.x || node.y !== position.y) {
+        node.x = position.x
+        node.y = position.y
+        publish()
+      }
+    }
+  } else if (target) addEdge(previous.id, target)
+}
+function cancelGesture() {
+  if (!gesture) return
+  suppressClick = gesture.moved
+  clearGesture()
+  state.value = clone(props.modelValue)
+}
+function cancelPointer(event: PointerEvent) {
+  if (event.pointerId === gesture?.pointer) cancelGesture()
+}
+function guardClick(event: MouseEvent) {
+  if (!suppressClick || event.detail === 0) return
+  event.preventDefault()
+  event.stopPropagation()
+}
+onBeforeUnmount(() => { clearGesture(); window.removeEventListener('keydown', onKey) })
+onMounted(() => window.addEventListener('keydown', onKey))
+function onKey(event: KeyboardEvent) {
+  if (event.key !== 'Escape') return
+  cancelGesture()
+  connecting.value = null
+}
+function addEdge(source: string, target: string) {
+  if (!canConnect(source, target)) return
+  state.value.edges.push({ id: uid(), source, target })
+  publish()
+}
+function armLink(id: string) { connecting.value = connecting.value === id ? null : id }
+function finishLink(id: string) {
+  const source = connecting.value
+  if (!source || source === id) return
+  connecting.value = null
+  addEdge(source, id)
+}
+function onNodeClick(node: RelationNode) {
+  selected.value = node.id
+  finishLink(node.id)
+}
+function useLinkButton(id: string) {
+  if (connecting.value && connecting.value !== id) finishLink(id)
+  else armLink(id)
+}
 function removeNode(id: string) { state.value.nodes = state.value.nodes.filter(n => n.id !== id); state.value.edges = state.value.edges.filter(e => e.source !== id && e.target !== id); if (selected.value === id) selected.value = null; if (connecting.value === id) connecting.value = null; publish() }
 function removeEdge(id: string) { state.value.edges = state.value.edges.filter(e => e.id !== id); publish() }
 function zoomAt(factor: number, x: number, y: number) { const v = state.value.viewport; const next = Math.max(.2, Math.min(2, v.zoom * factor)); v.x = x - (x - v.x) * next / v.zoom; v.y = y - (y - v.y) * next / v.zoom; v.zoom = next; emit('viewport-change', { ...v }) }
-function wheel(event: WheelEvent) { const rect = stage.value?.getBoundingClientRect(); if (rect) zoomAt(event.deltaY < 0 ? 1.1 : 1 / 1.1, event.clientX - rect.left, event.clientY - rect.top) }
+function wheel(event: WheelEvent) {
+  if (gesture) return
+  const rect = stage.value?.getBoundingClientRect()
+  if (rect) zoomAt(event.deltaY < 0 ? 1.1 : 1 / 1.1, event.clientX - rect.left, event.clientY - rect.top)
+}
 function fit() {
   const nodes = state.value.nodes, rect = stage.value?.getBoundingClientRect(); if (!nodes.length || !rect) return
   const minX = Math.min(...nodes.map(n => n.x)), minY = Math.min(...nodes.map(n => n.y)), maxX = Math.max(...nodes.map(n => n.x + width)), maxY = Math.max(...nodes.map(n => n.y + labelHeight + height))
@@ -115,17 +219,25 @@ function zoomButton(factor: number) { const rect = stage.value?.getBoundingClien
 function resetView() { state.value.viewport = { x: 0, y: 0, zoom: 1 }; emit('viewport-change', { ...state.value.viewport }) }
 
 /** 源节点右缘到目标节点左缘的三次贝塞尔曲线。 */
-function anchors(edge: { source: string; target: string }) {
-  const source = nodeById(edge.source), target = nodeById(edge.target)
-  if (!source || !target) return null
-  const x1 = source.x + width, y1 = source.y + labelHeight + height / 2, x2 = target.x, y2 = target.y + labelHeight + height / 2
+function curve(source: RelationNode, x2: number, y2: number) {
+  const x1 = source.x + width, y1 = source.y + labelHeight + height / 2
   const bend = Math.max(50, Math.abs(x2 - x1) / 2)
   return { x1, y1, x2, y2, c1x: x1 + bend, c1y: y1, c2x: x2 - bend, c2y: y2 }
 }
-function edgePath(edge: { source: string; target: string }) {
-  const a = anchors(edge); if (!a) return ''
-  return `M${a.x1},${a.y1} C${a.c1x},${a.c1y} ${a.c2x},${a.c2y} ${a.x2},${a.y2}`
+function anchors(edge: { source: string; target: string }) {
+  const source = nodeById(edge.source), target = nodeById(edge.target)
+  return source && target ? curve(source, target.x, target.y + labelHeight + height / 2) : null
 }
+function pathData(a: ReturnType<typeof anchors>) {
+  return a ? `M${a.x1},${a.y1} C${a.c1x},${a.c1y} ${a.c2x},${a.c2y} ${a.x2},${a.y2}` : ''
+}
+const previewPath = computed(() => {
+  const preview = linkPreview.value
+  if (!preview) return ''
+  if (preview.target) return pathData(anchors({ source: preview.source, target: preview.target }))
+  const source = nodeById(preview.source)
+  return source ? pathData(curve(source, preview.x, preview.y)) : ''
+})
 function edgeMid(edge: { source: string; target: string }) {
   const a = anchors(edge); if (!a) return { x: 0, y: 0 }
   return { x: (a.x1 + 3 * a.c1x + 3 * a.c2x + a.x2) / 8, y: (a.y1 + 3 * a.c1y + 3 * a.c2y + a.y2) / 8 }
@@ -133,24 +245,25 @@ function edgeMid(edge: { source: string; target: string }) {
 </script>
 
 <template>
-  <section class="relation-canvas" aria-label="关系画布">
-    <div ref="stage" class="stage" @pointerdown.self="begin($event, 'pan')" @wheel.prevent="wheel">
+  <section class="relation-canvas" aria-label="关系画布" @pointerdown.capture="suppressClick = false" @click.capture="guardClick">
+    <div ref="stage" class="stage" @pointerdown="begin($event, 'pan')" @lostpointercapture.self="cancelPointer" @wheel.prevent="wheel">
       <div class="world" :style="{ transform: `translate(${state.viewport.x}px, ${state.viewport.y}px) scale(${state.viewport.zoom})` }">
         <svg class="edges" aria-label="连线">
           <g v-for="edge in state.edges" :key="edge.id" class="edge-group" :class="{ active: selected === edge.source || selected === edge.target }">
             <template v-if="anchors(edge)">
-              <path class="edge-path" :d="edgePath(edge)" />
+              <path class="edge-path" :d="pathData(anchors(edge))" />
               <text class="edge-delete" :x="edgeMid(edge).x" :y="edgeMid(edge).y" @pointerdown.stop @click.stop="removeEdge(edge.id)">×</text>
             </template>
           </g>
+          <path v-if="previewPath" class="edge-preview" :d="previewPath" aria-hidden="true" />
         </svg>
         <article
           v-for="node in state.nodes" :key="node.id" class="node"
-          :class="[node.type, { selected: selected === node.id, armed: connecting && connecting !== node.id, linking: connecting === node.id }]"
+          :class="[node.type, { selected: selected === node.id, armed: connecting && connecting !== node.id, linking: connecting === node.id || linkPreview?.source === node.id }]"
           :style="{ left: `${node.x}px`, top: `${node.y}px` }"
-          @pointerdown.stop="selected = node.id" @click.stop="onNodeClick(node)"
+          @pointerdown.stop="begin($event, 'node', node)" @click.stop="onNodeClick(node)"
         >
-          <header class="node-label" :title="`${labels[node.type]}：${node.title}`" @pointerdown.stop="begin($event, 'node', node)">
+          <header class="node-label" :title="`${labels[node.type]}：${node.title}`">
             <span class="node-kind"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path v-for="(d, i) in ICONS[NODE_ICON[node.type]]" :key="i" :d="d" /></svg></span>
             <span class="node-title">{{ node.title }}</span>
             <span class="node-type">{{ labels[node.type] }}</span>
@@ -162,7 +275,7 @@ function edgeMid(edge: { source: string; target: string }) {
               <p>{{ node.metadata || '暂无内容' }}</p>
             </div>
             <div class="node-actions" @pointerdown.stop>
-              <button type="button" :aria-label="connecting === node.id ? '取消连线' : '连线'" :title="connecting === node.id ? '取消连线' : '连线到其他节点'" @click.stop="connecting === node.id ? connecting = null : connect(node.id)">
+              <button type="button" :aria-label="connecting === node.id ? '取消连线' : '连线'" :title="connecting === node.id ? '取消连线' : '连线到其他节点'" @click.stop="useLinkButton(node.id)">
                 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path v-for="(d, i) in ICONS.link" :key="i" :d="d" /></svg>
               </button>
               <button v-if="node.type !== 'shot'" type="button" aria-label="删除" title="删除节点" @click.stop="removeNode(node.id)">
@@ -170,6 +283,16 @@ function edgeMid(edge: { source: string; target: string }) {
               </button>
             </div>
           </div>
+          <button
+            type="button" class="port port-input" :class="{ 'drop-target': linkPreview?.target === node.id }"
+            :aria-label="`${node.title} 输入端口`" title="输入端口"
+            :data-input-for="node.id" @pointerdown.stop @click.stop="finishLink(node.id)"
+          ></button>
+          <button
+            type="button" class="port port-output" :aria-label="`${node.title} 输出端口`" title="输出端口"
+            :aria-pressed="connecting === node.id"
+            @pointerdown.stop="begin($event, 'link', node)" @click.stop="armLink(node.id)"
+          ></button>
         </article>
       </div>
     </div>
@@ -262,9 +385,16 @@ button, input, textarea, select { font: inherit; }
 .edge-group:hover .edge-path, .edge-group.active .edge-path { stroke: var(--accent); }
 .edge-delete { fill: #a0a0ab; font-size: 14px; text-anchor: middle; dominant-baseline: middle; cursor: pointer; opacity: 0; pointer-events: auto; transition: opacity .16s ease, fill .16s ease; }
 .edge-group:hover .edge-delete { opacity: 1; fill: #ffb4b4; }
-.node { position: absolute; width: 200px; pointer-events: auto; }
-.node-label { display: flex; align-items: center; gap: 6px; height: 24px; margin-bottom: 4px; padding: 0 2px; font-size: 11px; color: var(--muted); cursor: grab; user-select: none; touch-action: none; }
-.node-label:active { cursor: grabbing; }
+.edge-preview { fill: none; stroke: var(--accent); stroke-width: 2; stroke-dasharray: 6 4; pointer-events: none; }
+.node { position: absolute; width: 200px; pointer-events: auto; cursor: grab; user-select: none; }
+.node:active { cursor: grabbing; }
+.node-label { display: flex; align-items: center; gap: 6px; height: 24px; margin-bottom: 4px; padding: 0 2px; font-size: 11px; color: var(--muted); }
+.port { position: absolute; top: 103px; width: 22px; height: 22px; padding: 0; transform: translate(-50%, -50%); display: grid; place-items: center; border: 0; border-radius: 50%; background: transparent; cursor: crosshair; }
+.port-input { left: 0; }
+.port-output { left: 100%; }
+.port::before { content: ''; width: 10px; height: 10px; box-sizing: border-box; border: 2px solid #8b8b96; border-radius: 50%; background: var(--ink-1); }
+.port:hover::before, .port:focus-visible::before, .port.drop-target::before, .node.linking .port-output::before { background: var(--accent); border-color: var(--accent); }
+.port:focus-visible, .port.drop-target { outline: 2px solid var(--accent); outline-offset: -3px; }
 .node-kind { display: grid; place-items: center; width: 15px; height: 15px; color: #74747f; }
 .node-kind .icon { width: 13px; height: 13px; stroke-width: 1.7; }
 .node-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #b6b6c0; }

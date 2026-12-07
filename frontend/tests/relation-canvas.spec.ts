@@ -1,4 +1,5 @@
-import { test, expect } from '@playwright/test'
+import { test, expect, type Locator, type Page } from '@playwright/test'
+import type { RelationCanvasModel } from '../src/lib/relationCanvas'
 import { createServer, type ViteDevServer } from 'vite'
 
 let server: ViteDevServer
@@ -17,10 +18,143 @@ test.beforeEach(async ({ page }) => {
   await page.evaluate(async () => {
     const { createApp, reactive, h } = await import(/* @vite-ignore */ '/node_modules/.vite/deps/vue.js')
     const { default: Canvas } = await import(/* @vite-ignore */ '/src/components/RelationCanvas.vue')
-    const state = reactive({ model: { nodes: [], edges: [], viewport: { x: 30, y: 30, zoom: 1 } }, selectedImageNode: '', mode: true })
+    const state = reactive({
+      model: { nodes: [], edges: [], viewport: { x: 30, y: 30, zoom: 1 } } as RelationCanvasModel,
+      updates: 0, viewportUpdates: 0, selectedImageNode: '', mode: true,
+    })
     ;(window as any).canvasTest = state
-    createApp({ render: () => state.mode ? h(Canvas, { modelValue: state.model, 'onUpdate:modelValue': (value: any) => { state.model = value }, onSelectImage: (id: string) => { state.selectedImageNode = id }, onViewportChange: (viewport: any) => { state.model.viewport = viewport } }) : h('div', '分镜工作台') }).mount('#app')
+    createApp({ render: () => state.mode ? h(Canvas, {
+      modelValue: state.model,
+      'onUpdate:modelValue': (value: RelationCanvasModel) => { state.updates++; state.model = value },
+      onSelectImage: (id: string) => { state.selectedImageNode = id },
+      onViewportChange: (viewport: RelationCanvasModel['viewport']) => { state.viewportUpdates++; state.model.viewport = viewport },
+    }) : h('div', '分镜工作台') }).mount('#app')
   })
+})
+
+async function canvasState(page: Page) {
+  return page.evaluate(() => {
+    const { model, updates, viewportUpdates } = (window as any).canvasTest
+    return { model, updates, viewportUpdates } as { model: RelationCanvasModel; updates: number; viewportUpdates: number }
+  })
+}
+
+async function seedNodes(page: Page) {
+  await page.evaluate(() => {
+    const state = (window as any).canvasTest
+    state.model = {
+      nodes: [
+        { id: 'shot-7', type: 'shot', shotId: 7, title: '第 1 镜', metadata: '', x: 100, y: 80, image: { uploadId: 42, url: '/image' } },
+        { id: 'reference', type: 'reference', title: '参考图', metadata: '', x: 165, y: 220 },
+      ],
+      edges: [], viewport: { x: 50, y: 45, zoom: 0.8 },
+    } satisfies RelationCanvasModel
+  })
+}
+
+async function center(locator: Locator) {
+  await expect(locator).toBeVisible()
+  const box = (await locator.boundingBox())!
+  return { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+}
+
+async function pickUp(page: Page, locator: Locator) {
+  const point = await center(locator)
+  await page.mouse.move(point.x, point.y)
+  await page.mouse.down()
+  return point
+}
+
+test('从卡片图片、占位内容和标题拖动节点，空白处平移并保留位置', async ({ page }) => {
+  await seedNodes(page)
+  const canvas = page.getByRole('region', { name: '关系画布' })
+  const shot = canvas.locator('.node.shot')
+  const reference = canvas.locator('.node.reference')
+  const start = await pickUp(page, shot.locator('img'))
+  await page.mouse.move(start.x + 2, start.y)
+  await expect(shot).toHaveCSS('left', '100px')
+  await page.mouse.move(start.x + 48, start.y + 32, { steps: 6 })
+  await expect(shot).toHaveCSS('left', '160px')
+  expect((await canvasState(page)).updates).toBe(0)
+  await page.mouse.up()
+  expect((await canvasState(page)).model.nodes[0]).toMatchObject({ id: 'shot-7', x: 160, y: 120 })
+
+  const closeInspector = canvas.getByRole('button', { name: '关闭节点信息' })
+  await closeInspector.click()
+  const placeholder = await pickUp(page, reference.locator('.node-empty p'))
+  await page.mouse.move(placeholder.x + 24, placeholder.y + 16, { steps: 4 })
+  await page.mouse.up()
+  await closeInspector.click()
+  const header = await pickUp(page, reference.locator('header'))
+  await page.mouse.move(header.x + 16, header.y + 24, { steps: 4 })
+  await page.mouse.up()
+  expect((await canvasState(page)).model.nodes[1]).toMatchObject({ x: 215, y: 270 })
+  await closeInspector.click()
+
+  const stage = (await canvas.locator('.stage').boundingBox())!
+  const blank = { x: stage.x + 80, y: stage.y + 320 }
+  await page.mouse.move(blank.x, blank.y)
+  await page.mouse.down()
+  await page.mouse.move(blank.x + 48, blank.y - 16, { steps: 5 })
+  await expect(canvas.locator('.world')).toHaveCSS('transform', 'matrix(0.8, 0, 0, 0.8, 98, 29)')
+  expect((await canvasState(page)).viewportUpdates).toBe(0)
+  await page.mouse.up()
+  const saved = await canvasState(page)
+  expect(saved).toMatchObject({ updates: 3, viewportUpdates: 1, model: { viewport: { x: 98, y: 29, zoom: 0.8 } } })
+  await page.evaluate(() => { (window as any).canvasTest.mode = false })
+  await expect(canvas).toHaveCount(0)
+  await page.evaluate(() => { (window as any).canvasTest.mode = true })
+  await expect(shot).toHaveCSS('left', '160px')
+  await expect(reference).toHaveCSS('top', '270px')
+  await expect(canvas.locator('.world')).toHaveCSS('transform', 'matrix(0.8, 0, 0, 0.8, 98, 29)')
+})
+
+test('拖动输出端口预览连线，忽略无效释放并保留键盘连线', async ({ page }) => {
+  await seedNodes(page)
+  const canvas = page.getByRole('region', { name: '关系画布' })
+  const shotOutput = canvas.getByRole('button', { name: '第 1 镜 输出端口' })
+  const shotInput = canvas.getByRole('button', { name: '第 1 镜 输入端口' })
+  const refOutput = canvas.getByRole('button', { name: '参考图 输出端口' })
+  const refInput = canvas.getByRole('button', { name: '参考图 输入端口' })
+  const preview = canvas.locator('.edge-preview')
+  const path = canvas.locator('.edge-path')
+  const input = await center(refInput)
+  const output = await pickUp(page, shotOutput)
+  await page.mouse.move(output.x + 20, output.y + 12, { steps: 5 })
+  await expect(preview).toBeVisible()
+  const floating = await preview.getAttribute('d')
+  await page.mouse.move(input.x, input.y, { steps: 4 })
+  await expect(refInput).toHaveClass(/drop-target/)
+  await expect(preview).not.toHaveAttribute('d', floating!)
+  await expect(path).toHaveCount(0)
+  expect((await canvasState(page)).updates).toBe(0)
+  await page.mouse.up()
+  await expect(preview).toHaveCount(0)
+  await expect(path).toHaveCount(1)
+  expect(await canvasState(page)).toMatchObject({ updates: 1, model: { edges: [{ source: 'shot-7', target: 'reference' }] } })
+
+  const self = await center(shotInput)
+  for (const drop of [input, self, { x: input.x + 20, y: input.y + 140 }]) {
+    await pickUp(page, shotOutput)
+    await page.mouse.move(drop.x, drop.y, { steps: 5 })
+    await expect(preview).toHaveCount(1)
+    await expect(canvas.locator('.drop-target')).toHaveCount(0)
+    await page.mouse.up()
+    await expect(preview).toHaveCount(0)
+  }
+  await pickUp(page, refOutput)
+  await page.mouse.move(self.x, self.y, { steps: 5 })
+  await expect(shotInput).toHaveClass(/drop-target/)
+  await page.keyboard.press('Escape')
+  await page.mouse.up()
+  await expect(preview).toHaveCount(0)
+  expect((await canvasState(page)).updates).toBe(1)
+
+  await refOutput.press('Space')
+  await expect(refOutput).toHaveAttribute('aria-pressed', 'true')
+  await shotInput.press('Enter')
+  await expect(path).toHaveCount(2)
+  expect((await canvasState(page)).model.edges[1]).toMatchObject({ source: 'reference', target: 'shot-7' })
 })
 
 test('新增节点、连线、删除连线及删除节点清理关联边', async ({ page }) => {
