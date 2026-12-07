@@ -242,7 +242,7 @@ def build_expand_prompt(payload: ExpandShotRequest) -> str:
         f"剧情梗概：{payload.idea}\n二创风格：{payload.style}\n"
         f"{anchor_block}\n"
         f"完整镜头计划（共 {len(payload.plan.shots)} 镜）：\n{plan_lines}\n"
-        f"现在只写第 {payload.index} 镜：{target.duration} / {target.scale} / {target.lens} / {target.move}。\n"
+        f"现在只写第 {payload.index} 镜：{target.duration} / {target.scale} / {target.lens} / {target.move}；镜头目的：{target.purpose}。\n"
         f"提示词语言：{language}。"
     )
 

@@ -93,12 +93,20 @@ class _CompatProvider(OpenAICompatProvider):
         self._burst_retries = 0
 
         try:
-            content = body["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise LLMError("UPSTREAM_SHAPE", json.dumps(body, ensure_ascii=False)[:500]) from exc
+            choice = body["choices"][0]
+            message = choice["message"]
+            content = message.get("content")
+        except (KeyError, IndexError, TypeError, AttributeError) as exc:
+            raise LLMError("UPSTREAM_SHAPE", "模型响应缺少 choices/message") from exc
         if isinstance(content, dict):
             return content
-        return extract_json_object(str(content))
+        try:
+            return extract_json_object(content if isinstance(content, str) else "")
+        except ValueError as exc:
+            # reasoning_content 不是最终答案，不能从中猜测 JSON；避免暴露模型输出。
+            reason = choice.get("finish_reason") or "unknown"
+            has_reasoning = bool(message.get("reasoning_content"))
+            raise LLMError("UPSTREAM_INVALID_JSON", f"模型未返回可解析 JSON（finish_reason={reason}, reasoning_present={has_reasoning}）") from exc
 
 
 def _build_agent() -> ForwardAgent:
@@ -217,6 +225,9 @@ async def agent_plan(request: GenerateRequest) -> tuple[ShotPlan, bool]:
                     lens=shot.lens,
                     move=shot.move,
                     purpose=card.action[:60],
+                    original_plan={"duration": shot.duration, "scale": shot.scale,
+                                   "lens": shot.lens, "move": shot.move,
+                                   "purpose": card.action[:60]},
                     agent_shot=shot,
                 )
             )

@@ -209,6 +209,57 @@ def test_planned_shot_reference_blocks_character_delete(alice):
     assert alice.delete(f'/api/v1/characters/{character}').status_code == 409
 
 
+def test_canvas_references_owned_url_normalized_and_atomic(alice, bob):
+    import io
+    from PIL import Image
+
+    def upload(client, color):
+        data = io.BytesIO()
+        Image.new('RGB', (2, 2), color).save(data, format='PNG')
+        response = client.post('/api/v1/uploads', files={'file': ('image.png', data.getvalue(), 'image/png')})
+        assert response.status_code == 200
+        return response.json()['id']
+
+    own_image, other_image = upload(alice, 'red'), upload(bob, 'blue')
+    own_character = alice.post('/api/v1/characters', json={'name': '画布本用户角色'}).json()['id']
+    other_character = bob.post('/api/v1/characters', json={'name': '画布其他用户角色'}).json()['id']
+    def board(character, image):
+        return {'canvas': {'nodes': [{'id': 'n', 'characterId': character, 'image': image}], 'edges': []}}
+    valid = board(own_character, {'uploadId': own_image, 'url': 'https://evil.invalid/track'})
+    created = alice.post('/api/v1/projects', json={'name': '画布校验', 'storyboard': valid})
+    assert created.status_code == 201, created.text
+    project = created.json()
+    expected = f'/api/v1/uploads/{own_image}'
+    assert project['storyboard']['canvas']['nodes'][0]['image']['url'] == expected
+    updated = alice.put(f"/api/v1/projects/{project['id']}", json={'storyboard': valid})
+    assert updated.status_code == 200
+    assert updated.json()['storyboard']['canvas']['nodes'][0]['image']['url'] == expected
+    baseline = updated.json()
+    invalid_boards = [board(value, None) for value in (other_character, 999999999, True, '1', -1)]
+    invalid_boards += [board(None, {'uploadId': value, 'url': 'https://evil.invalid'}) for value in (other_image, 999999999, True, '1', -1)]
+    invalid_boards += [board(None, 'invalid'), {'canvas': {'nodes': ['invalid']}}]
+    for invalid in invalid_boards:
+        assert alice.post('/api/v1/projects', json={'name': '无效画布', 'storyboard': invalid}).status_code == 422
+        rejected = alice.put(f"/api/v1/projects/{project['id']}", json={'name': '不应保存', 'storyboard': invalid})
+        assert rejected.status_code == 422
+        current = alice.get(f"/api/v1/projects/{project['id']}").json()
+        assert current['storyboard'] == baseline['storyboard']
+        assert current['version'] == baseline['version']
+        assert current['name'] == baseline['name']
+    assert alice.post('/api/v1/projects', json={'name': '空引用', 'storyboard': board(None, None)}).status_code == 201
+
+
+def test_canvas_character_reference_blocks_deletion(alice):
+    character = alice.post('/api/v1/characters', json={'name': '画布删除保护'}).json()['id']
+    storyboard = {'canvas': {'nodes': [{'id': 'canvas-node', 'characterId': character}], 'edges': []}}
+    project = alice.post('/api/v1/projects', json={'name': '画布角色引用', 'storyboard': storyboard}).json()
+    response = alice.delete(f'/api/v1/characters/{character}')
+    assert response.status_code == 409
+    assert any(item['scope'] == 'canvas' and item['node_id'] == 'canvas-node' for item in response.json()['used_by'])
+    assert alice.put(f"/api/v1/projects/{project['id']}", json={'storyboard': {'canvas': {'nodes': [], 'edges': []}}}).status_code == 200
+    assert alice.delete(f'/api/v1/characters/{character}').status_code == 204
+
+
 def test_update_missing_project_is_404(alice):
     assert alice.put("/api/v1/projects/999999", json={"name": "x"}).status_code == 404
     assert alice.delete("/api/v1/projects/999999").status_code == 404

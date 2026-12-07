@@ -1,10 +1,13 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import LoginDialog from './components/LoginDialog.vue'
 import UserMenu from './components/UserMenu.vue'
 import AssetCenter from './components/AssetCenter.vue'
 import CharacterEditor from './components/CharacterEditor.vue'
 import ShotBoard from './components/ShotBoard.vue'
+import RelationCanvas from './components/RelationCanvas.vue'
+import RelationImagePicker from './components/RelationImagePicker.vue'
+import type { RelationCanvasModel, RelationImage, RelationViewport } from './lib/relationCanvas'
 import StoryboardStrip from './components/StoryboardStrip.vue'
 import PlanPanel from './components/PlanPanel.vue'
 import RefineDialog from './components/RefineDialog.vue'
@@ -28,6 +31,12 @@ const models = ['即梦 Jimeng', '可灵 Kling', 'Runway Gen-3']
 const model = ref(models[0])
 const mode = ref<'forward' | 'reverse'>('forward')
 const viewMode = ref<'grid' | 'list'>('grid')
+const workspaceMode = ref<'board' | 'canvas'>('board')
+const emptyCanvas = (): RelationCanvasModel => ({ nodes: [], edges: [], viewport: { x: 30, y: 30, zoom: 1 } })
+const canvasDoc = ref<RelationCanvasModel>(emptyCanvas())
+const imageNodeId = ref<string | null>(null)
+let imagePickerEpoch = 0
+const imagePickerBusy = ref(false)
 const project = ref('黑神话：最后一盏灯')
 /**
  * 剧情梗概：项目级字段，随 storyboard 一起保存。
@@ -109,6 +118,7 @@ async function generate() {
     return
   }
   loading.value = true
+  const generation = expansionGeneration
   try {
     // B4 阶段一：先出镜头计划，用户确认后再逐镜展开提示词。
     const data = await api.post<{ plan: ShotPlan }>('/api/v1/storyboard/plan', {
@@ -118,12 +128,15 @@ async function generate() {
       character_anchors: projectCharacterAnchors.value,
       model: model.value,
     })
+    if (generation !== expansionGeneration) return
     if (!data.plan?.shots?.length) throw new Error('模型没有返回镜头计划')
     plan.value = data.plan
+    resetExpansion()
+    platformWarning.value = ''
     expandedShots.value = {}
     expandProgress.value = {}
     // G2：另两家平台版在后台补，不阻塞计划展示；失败也不打断用户
-    void fillPlatforms(data.plan)
+    requestPlatformFill(plan.value)
     const demo = data.plan.narrative?.startsWith('【演示数据')
     notify(
       demo
@@ -131,6 +144,7 @@ async function generate() {
         : `已生成 ${data.plan.shots.length} 镜的计划，确认后展开提示词`,
     )
   } catch (error) {
+    if (generation !== expansionGeneration) return
     const reason = error instanceof Error ? error.message : '未知错误'
     // 生成失败时面板里可能还留着上一次的计划，说明清楚避免误以为是新结果
     notify(
@@ -143,6 +157,19 @@ async function generate() {
   }
 }
 const PLATFORM_KEYS = ['jimeng', 'kling', 'runway'] as const
+const platformWarning = ref('')
+let expansionGeneration = 0
+let platformFill: Promise<void> | null = null
+function requestPlatformFill(target: ShotPlan) {
+  const previous = platformFill
+  const generation = expansionGeneration
+  const operation = (async () => {
+    if (previous) await previous
+    if (generation === expansionGeneration) await fillPlatforms(target)
+  })()
+  platformFill = operation
+  void operation.finally(() => { if (platformFill === operation) platformFill = null })
+}
 /**
  * G2：后台补齐另外两家平台的提示词。
  *
@@ -150,19 +177,26 @@ const PLATFORM_KEYS = ['jimeng', 'kling', 'runway'] as const
  * 页签保持"未生成"即可，绝不打断主流程。
  */
 async function fillPlatforms(target: ShotPlan) {
+  const generation = expansionGeneration
   const planned = target.shots
     .map((item) => item.agent_shot)
     .filter((item): item is Shot => Boolean(item))
   if (!planned.length) return
 
-  const have = new Set<string>()
-  planned.forEach((shot) => Object.keys(shot.platform_prompts ?? {}).forEach((key) => have.add(key)))
-  const wanted = PLATFORM_KEYS.filter((key) => !have.has(key))
+  // 平台版只属于生成它时的标准提示词；来源变化后整组缓存均已过期。
+  for (const shot of planned) {
+    if (shot.platform_source !== shot.prompt) {
+      shot.platform_prompts = {}
+      shot.platform_source = shot.prompt
+    }
+  }
+  const wanted = PLATFORM_KEYS.filter((key) => planned.some((shot) => !shot.platform_prompts?.[key]?.trim()))
   if (!wanted.length) return
 
   try {
     const data = await api.post<{
       variants?: { shot_id: number; platform_prompts: Record<string, string>; source?: string }[]
+      warning?: string | null
     }>('/api/v1/storyboard/platforms', {
       shots: planned,
       platforms: wanted,
@@ -170,29 +204,34 @@ async function fillPlatforms(target: ShotPlan) {
       anchors: projectAnchors.value,
       character_anchors: projectCharacterAnchors.value,
     })
+    if (generation !== expansionGeneration) return
+    if (plan.value === target || expansionTarget === target) platformWarning.value = data.warning ?? ''
     for (const variant of data.variants ?? []) {
-      // 计划里的卡片和已经展开的卡片是两份数据，都要更新
       for (const item of target.shots) {
-        if (item.agent_shot && item.agent_shot.id === variant.shot_id) {
-          item.agent_shot.platform_prompts = {
-            ...(item.agent_shot.platform_prompts ?? {}),
-            ...variant.platform_prompts,
+        const original = item.agent_shot
+        if (!original || original.id !== variant.shot_id || original.prompt !== variant.source) continue
+        const merge = (shot: Shot) => {
+          if (shot.platform_source !== variant.source) {
+            shot.platform_prompts = {}
+            shot.platform_source = variant.source
           }
+          const missing = Object.fromEntries(Object.entries(variant.platform_prompts).filter(
+            ([key]) => !shot.platform_prompts?.[key]?.trim(),
+          ))
+          shot.platform_prompts = { ...(shot.platform_prompts ?? {}), ...missing }
         }
-      }
-      // 只合并到「同一版标准提示词」产出的镜头，避免写进上一轮生成的旧卡片
-      const live = shots.value.find(
-        (shot) => shot.id === variant.shot_id && shot.platform_source === variant.source,
-      )
-      if (live) {
-        live.platform_prompts = {
-          ...(live.platform_prompts ?? {}),
-          ...variant.platform_prompts,
+        merge(original)
+        if (expansionTarget === target) {
+          const expanded = expandedShots.value[item.index]
+          if (expanded && expanded.prompt === variant.source) merge(expanded)
+          const liveId = expansionMode.value === 'append' ? appendIds[item.index] : (expanded?.id ?? item.index)
+          const live = shots.value.find((shot) => shot.id === liveId && shot.prompt === variant.source)
+          if (live) merge(live)
         }
       }
     }
-  } catch {
-    /* 后台补齐失败不影响主流程 */
+  } catch (error) {
+    if (generation === expansionGeneration && (plan.value === target || expansionTarget === target)) platformWarning.value = `平台版补齐失败：${error instanceof Error ? error.message : '未知错误'}`
   }
 }
 
@@ -314,8 +353,13 @@ function removeShot(shot: Shot) {
   const index = shots.value.findIndex((item) => item.id === shot.id)
   if (index === -1) return
   if (!window.confirm(`删除「${shot.title || '该镜头'}」？此操作不可恢复。`)) return
+  history.commit()
   const removed = shots.value[index]
+  const currentCanvas = canvasModel.value
+  const removedNodes = new Set(currentCanvas.nodes.filter(node => node.type === 'shot' && node.shotId === shot.id).map(node => node.id))
+  canvasDoc.value = { ...currentCanvas, nodes: currentCanvas.nodes.filter(node => !removedNodes.has(node.id)), edges: currentCanvas.edges.filter(edge => !removedNodes.has(edge.source) && !removedNodes.has(edge.target)) }
   shots.value.splice(index, 1)
+  history.commit()
   // 缩略导航的高亮索引可能已越界，重置掉
   if (activeShotIndex.value !== null && activeShotIndex.value >= shots.value.length) {
     activeShotIndex.value = null
@@ -375,9 +419,10 @@ function injectMissing(shot: Shot) {
 // ---- A2：撤销 / 重做 ----
 
 const history = useHistory(
-  () => shots.value,
+  () => ({ shots: shots.value, nodes: canvasDoc.value.nodes, edges: canvasDoc.value.edges }),
   (next) => {
-    shots.value = next
+    shots.value = next.shots
+    canvasDoc.value = { ...canvasDoc.value, nodes: next.nodes, edges: next.edges }
   },
 )
 
@@ -399,7 +444,8 @@ function onKeydown(event: KeyboardEvent) {
     editorOpen.value ||
     exportOpen.value ||
     bindingShot.value !== null ||
-    refineCandidate.value !== null
+    refineCandidate.value !== null ||
+    imageNodeId.value !== null
   ) {
     return
   }
@@ -411,6 +457,7 @@ function onKeydown(event: KeyboardEvent) {
     void manualSave()
     return
   }
+  if (workspaceMode.value === 'canvas' && isTypingTarget(event.target) && meta && (key === 'z' || key === 'y')) return
   if (meta && key === 'z') {
     event.preventDefault()
     if (event.shiftKey) history.redo()
@@ -431,6 +478,7 @@ function onKeydown(event: KeyboardEvent) {
   // 在输入框里打字时不要吃掉方向键/删除键
   if (isTypingTarget(event.target)) return
 
+  if (workspaceMode.value === 'canvas') return
   if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
     if (!shots.value.length) return
     event.preventDefault()
@@ -465,7 +513,20 @@ const expanding = ref(false)
 const expansionMode = ref<'replace' | 'append'>('replace')
 /** 追加模式下，展开前的故事板快照与起始 id。 */
 let appendBase: Shot[] = []
-let appendIdStart = 0
+let appendIds: Record<number, number> = {}
+let expansionStarted = false
+let expansionTarget: ShotPlan | null = null
+let insertedIndexes = new Set<number>()
+
+function resetExpansion() {
+  expansionGeneration++
+  expanding.value = false
+  appendBase = []
+  appendIds = {}
+  expansionStarted = false
+  expansionTarget = null
+  insertedIndexes = new Set()
+}
 const refiningId = ref<number | null>(null)
 const refineCandidate = ref<{ before: Shot; after: Shot; instruction: string } | null>(null)
 const exportOpen = ref(false)
@@ -476,6 +537,9 @@ const referenceInput = ref<HTMLInputElement | null>(null)
 
 function updatePlan(next: ShotPlan) {
   plan.value = next
+  expandedShots.value = {}
+  expandProgress.value = {}
+  resetExpansion()
 }
 
 function cancelPlan() {
@@ -483,6 +547,8 @@ function cancelPlan() {
   plan.value = null
   expandedShots.value = {}
   expandProgress.value = {}
+  platformWarning.value = ''
+  resetExpansion()
 }
 
 function refreshFromExpansion(current: ShotPlan) {
@@ -492,33 +558,59 @@ function refreshFromExpansion(current: ShotPlan) {
   if (!ordered.length) return
 
   if (expansionMode.value === 'append') {
-    // id 用固定起点 + 序号生成，多次刷新时保持稳定，避免卡片被反复重建
-    const extra = ordered.map((shot, offset) => ({ ...shot, id: appendIdStart + offset }))
-    shots.value = [...appendBase, ...extra]
+    // 每个计划索引预分配 ID，完成顺序或重试都不会改变已显示卡片的身份。
+    for (const item of current.shots) {
+      const expanded = expandedShots.value[item.index]
+      if (!expanded || insertedIndexes.has(item.index)) continue
+      const id = appendIds[item.index]!
+      const position = current.shots.findIndex((other) =>
+        insertedIndexes.has(other.index) && other.index !== item.index &&
+        current.shots.indexOf(other) > current.shots.indexOf(item) &&
+        shots.value.some((shot) => shot.id === appendIds[other.index]),
+      )
+      const nextId = position < 0 ? undefined : appendIds[current.shots[position]!.index]
+      const livePosition = nextId === undefined ? -1 : shots.value.findIndex((shot) => shot.id === nextId)
+      shots.value.splice(livePosition < 0 ? shots.value.length : livePosition, 0, { ...expanded, id })
+      insertedIndexes.add(item.index)
+    }
     return
   }
-  shots.value = ordered
+  for (const item of current.shots) {
+    const expanded = expandedShots.value[item.index]
+    if (!expanded || insertedIndexes.has(item.index)) continue
+    if (!insertedIndexes.size) shots.value = []
+    const later = current.shots.slice(current.shots.indexOf(item) + 1).find((other) => insertedIndexes.has(other.index) && shots.value.some((shot) => shot.id === expandedShots.value[other.index]?.id))
+    const position = later ? shots.value.findIndex((shot) => shot.id === expandedShots.value[later.index]?.id) : -1
+    shots.value.splice(position < 0 ? shots.value.length : position, 0, expanded)
+    insertedIndexes.add(item.index)
+  }
 }
 
 /** B4 阶段二：逐镜并发展开；已完成的镜头不会重复请求，失败可单独重试。 */
 async function confirmPlan(mode: 'replace' | 'append' = 'replace') {
   const current = plan.value
   if (!current || expanding.value || !isAuthenticated.value) return
+  const generation = expansionGeneration
 
   // 覆盖确认：故事板上已有卡片时，替不替换由用户明确选择，不能静默清空
-  if (mode === 'replace' && shots.value.length) {
+  if (!expansionStarted && mode === 'replace' && shots.value.length) {
     const confirmed = window.confirm(
       `展开后会替换故事板上现有的 ${shots.value.length} 张卡片。\n原内容可以用 Ctrl+Z 撤销，继续？`,
     )
     if (!confirmed) return
   }
 
-  expansionMode.value = mode
-  if (mode === 'append') {
-    appendBase = shots.value.map((shot) => ({ ...shot }))
-    appendIdStart = Math.max(0, ...appendBase.map((shot) => shot.id)) + 1
-  } else {
-    appendBase = []
+  if (!expansionStarted) {
+    expansionStarted = true
+    expansionTarget = current
+    expansionMode.value = mode
+    if (mode === 'append') {
+      appendBase = shots.value.map((shot) => ({ ...shot }))
+      const start = Math.max(0, ...appendBase.map((shot) => shot.id)) + 1
+      appendIds = Object.fromEntries(current.shots.map((item, offset) => [item.index, start + offset]))
+    } else {
+      appendBase = []
+    }
   }
 
   expanding.value = true
@@ -552,10 +644,18 @@ async function confirmPlan(mode: 'replace' | 'append' = 'replace') {
             plan: current,
             index: item.index,
           })
+          if (generation !== expansionGeneration) return
+          if (item.agent_shot && data.shot.platform_source === item.agent_shot.prompt) {
+            data.shot.platform_prompts = {
+              ...item.agent_shot.platform_prompts,
+              ...data.shot.platform_prompts,
+            }
+          }
           expandedShots.value = { ...expandedShots.value, [item.index]: data.shot }
           expandProgress.value = { ...expandProgress.value, [item.index]: 'done' }
           refreshFromExpansion(current)
         } catch {
+          if (generation !== expansionGeneration) return
           expandProgress.value = { ...expandProgress.value, [item.index]: 'error' }
         }
       }
@@ -564,6 +664,16 @@ async function confirmPlan(mode: 'replace' | 'append' = 'replace') {
     // 并发 3 路：够快，也不会把模型服务打满
     await Promise.all(Array.from({ length: Math.min(3, pending.length) }, worker))
 
+    if (generation !== expansionGeneration) return
+    // 展开可能因编辑计划而重新生成提示词；针对实际成品再补一次。
+    for (const item of current.shots) {
+      const expanded = expandedShots.value[item.index]
+      if (expanded) item.agent_shot = expanded
+    }
+    if (current.shots.some((item) => {
+      const shot = expandedShots.value[item.index]
+      return shot && (shot.platform_source !== shot.prompt || PLATFORM_KEYS.some((key) => !shot.platform_prompts?.[key]?.trim()))
+    })) requestPlatformFill(current)
     const failed = current.shots.filter((item) => !expandedShots.value[item.index])
     if (failed.length) {
       notify(`${failed.length} 镜展开失败，可再点一次「确认并展开」只重试失败的镜头`)
@@ -575,7 +685,7 @@ async function confirmPlan(mode: 'replace' | 'append' = 'replace') {
       notify(`已展开 ${current.shots.length} 个镜头`)
     }
   } finally {
-    expanding.value = false
+    if (generation === expansionGeneration) expanding.value = false
   }
 }
 
@@ -749,6 +859,7 @@ type StoryboardDoc = {
   /** 项目补充词（画风 / 镜头语言） */
   extras: string[]
   plan?: ShotPlan | null
+  canvas?: RelationCanvasModel
   /** 旧版本字段：只在读取历史项目时兼容，不再写入 */
   anchors?: string[]
 }
@@ -769,6 +880,34 @@ let savedRevision = 0
 let saveInFlight: Promise<boolean> | null = null
 const projectTransition = ref(false)
 
+const canvasModel = computed<RelationCanvasModel>(() => {
+  const shotIds = new Set(shots.value.map(shot => shot.id))
+  const nodes = canvasDoc.value.nodes.filter(node => node.type !== 'shot' || (node.shotId != null && shotIds.has(node.shotId)))
+  const existing = new Set(nodes.filter(node => node.type === 'shot').map(node => node.shotId))
+  shots.value.forEach((shot, index) => {
+    if (!existing.has(shot.id)) nodes.push({ id: `shot-${shot.id}`, type: 'shot', shotId: shot.id, x: (index % 4) * 250, y: Math.floor(index / 4) * 200, title: `第 ${index + 1} 镜`, metadata: '' })
+  })
+  const ids = new Set(nodes.map(node => node.id))
+  return { nodes, edges: canvasDoc.value.edges.filter(edge => ids.has(edge.source) && ids.has(edge.target)), viewport: canvasDoc.value.viewport }
+})
+function updateCanvas(value: RelationCanvasModel) { canvasDoc.value = value }
+function updateViewport(viewport: RelationViewport) { canvasDoc.value = { ...canvasDoc.value, viewport } }
+function openCanvasShot(id: number) {
+  const index = shots.value.findIndex(shot => shot.id === id)
+  if (index < 0) return
+  workspaceMode.value = 'board'
+  void nextTick(() => scrollToShot(index))
+}
+function chooseCanvasImage(nodeId: string) { imagePickerEpoch = projectEpoch; imageNodeId.value = nodeId }
+function applyCanvasImage(image: RelationImage) {
+  if (imagePickerEpoch === projectEpoch && imageNodeId.value) {
+    const node = canvasModel.value.nodes.find(item => item.id === imageNodeId.value)
+    if (node && node.type !== 'shot') updateCanvas({ ...canvasModel.value, nodes: canvasModel.value.nodes.map(item => item.id === node.id ? { ...item, image } : item) })
+  }
+  imageNodeId.value = null
+  imagePickerBusy.value = false
+}
+
 function storyboardDoc(): StoryboardDoc {
   return {
     shots: shots.value,
@@ -778,11 +917,15 @@ function storyboardDoc(): StoryboardDoc {
     character_ids: projectCharacterIds.value,
     extras: extras.value,
     plan: plan.value,
+    canvas: canvasModel.value,
   }
 }
 
 function applyStoryboard(doc: Partial<StoryboardDoc> | undefined) {
   if (!doc) return
+  imageNodeId.value = null
+  imagePickerBusy.value = false
+  canvasDoc.value = doc.canvas && Array.isArray(doc.canvas.nodes) && Array.isArray(doc.canvas.edges) && doc.canvas.viewport ? doc.canvas : emptyCanvas()
   if (Array.isArray(doc.shots)) shots.value = doc.shots as Shot[]
   if (typeof doc.style === 'string') style.value = doc.style
   if (typeof doc.model === 'string') model.value = doc.model
@@ -804,6 +947,9 @@ function applyStoryboard(doc: Partial<StoryboardDoc> | undefined) {
 
   // 计划也随项目保存，刷新后可以继续展开未完成的镜头。
   plan.value = (doc.plan as ShotPlan | null | undefined) ?? null
+  expandedShots.value = {}
+  resetExpansion()
+  platformWarning.value = ''
   expandProgress.value = {}
   // 换项目后清空撤销栈，避免撤销到上一个项目的内容
   history.reset()
@@ -820,6 +966,7 @@ async function refreshProjects() {
 
 async function openProject(id: number) {
   const epoch = ++projectEpoch
+  resetExpansion()
   window.clearTimeout(saveTimer)
   saveTimer = undefined
   hydrating = true
@@ -1164,7 +1311,7 @@ onMounted(async () => {
   if (isAuthenticated.value) await ensureAssetsLoaded()
 })
 
-watch([project, style, model, idea, projectCharacterIds, extras, shots, plan], scheduleSave, { deep: true, flush: 'sync' })
+watch([project, style, model, idea, projectCharacterIds, extras, shots, plan, canvasDoc], scheduleSave, { deep: true, flush: 'sync' })
 
 watch(user, async (current, previous) => {
   if (current && !previous) {
@@ -1177,6 +1324,7 @@ watch(user, async (current, previous) => {
   }
   if (!current) {
     projectEpoch++
+    resetExpansion()
     window.clearTimeout(saveTimer)
     saveTimer = undefined
     saveInFlight = null
@@ -1213,18 +1361,24 @@ onBeforeUnmount(() => {
         <section class="anchor-card"><div class="anchor-head"><span class="anchor-symbol"><LockKeyhole :size="15" /></span><div><b>角色一致性锚点</b><small>CHARACTER ANCHORS</small></div><button class="mini-add" title="添加项目补充词" @click="addExtra"><Plus :size="15" /></button></div><p class="anchor-label">项目角色 <span class="muted">锚点由角色资产派生</span></p><div class="anchor-tags"><button v-for="character in assetCharacters" :key="character.id" class="anchor-char" :class="{ chosen: projectCharacterIds.includes(character.id) }" @click="toggleProjectCharacter(character.id)">{{ character.name }}</button><span v-if="!assetCharacters.length" class="anchor-note">右侧资产库还没有角色</span></div><template v-if="anchorSources.length"><p class="anchor-label">锚点来源 <span class="muted">标签 → token</span></p><ul class="anchor-sources"><li v-for="row in anchorSources" :key="`${row.token}|${row.label}`" :title="`${row.label} → ${row.token}`"><span class="src-lock" :class="row.lock">{{ row.lock === 'immutable' ? '固' : row.lock === 'identity' ? '身' : row.lock === 'mutable' ? '变' : '风' }}</span><span class="src-label">{{ row.label }}</span><span class="src-token">{{ row.token }}</span></li></ul></template><template v-if="anchorStats.length"><p class="anchor-label">锚点命中</p><ul class="anchor-stats"><li v-for="stat in anchorStats" :key="stat.text" :class="{ miss: stat.hits < stat.total }"><span class="anchor-text">{{ stat.text }}</span><span class="anchor-hit">{{ stat.hits }}/{{ stat.total }}</span></li></ul></template><template v-if="driftIssues.length"><p class="anchor-label">人物突变提示 <span class="muted">{{ driftIssues.length }} 处</span></p><ul class="drift-list"><li v-for="issue in driftIssues" :key="`${issue.characterId}-${issue.shotId}`"><b>{{ issue.name }}</b>：第 {{ issue.shotId }} 镜丢了「{{ issue.missing.join(', ') }}」（上一镜还在）</li></ul></template><template v-if="extras.length"><p class="anchor-label">项目补充词</p><div class="anchor-tags"><button v-for="extra in extras" :key="extra" class="anchor-tag" @click="removeExtra(extra)">{{ extra }} <X :size="10" /></button></div></template><p class="anchor-note">生成 / 展开 / 微调都会注入；缺失只在卡片上提示，不自动改写</p><p v-if="lintSummary.total" class="lint-summary" :class="{ warn: lintSummary.missing_any > 0 }"><ShieldCheck :size="11" />结构完整 {{ lintSummary.total - lintSummary.missing_any }}/{{ lintSummary.total }}<span v-if="lintSummary.over_limit">· {{ lintSummary.over_limit }} 镜超长</span></p></section><div class="drawer-model"><span>生成模型</span><span class="muted">决定分镜文案的基座</span></div><div class="select-wrap drawer-select"><select v-model="model" aria-label="选择生成模型"><option v-for="item in models" :key="item">{{ item }}</option></select><ChevronDown :size="14" /></div><button class="generate-btn" :disabled="loading || ideaEmpty" :title="ideaEmpty ? '先写一句剧情梗概' : ''" @click="generate"><WandSparkles :size="16" />生成分镜脚本<ArrowRight :size="15" /></button><div class="sidebar-footer">AI 创作引擎已就绪 <span>v1.2.0</span></div>
       </aside>
       <main class="canvas"><div class="canvas-top"><div><div class="breadcrumb">项目 <span>/</span> {{ project }}</div><div class="canvas-title"><h1>故事板</h1><span class="shot-count">{{ shots.length }} SHOTS</span></div></div><div class="collab-pill"><span></span>人机协同 · 等待你的灵感</div></div>
-        <div class="board-toolbar"><div class="toolbar-label"><Film :size="14" /><span>镜头序列</span><span class="toolbar-divider"></span><span class="subtle">{{ modelHint }}</span></div><div class="view-switch"><button :class="{ selected: viewMode === 'grid' }" @click="viewMode = 'grid'"><Layers3 :size="13" />卡片</button><button :class="{ selected: viewMode === 'list' }" @click="viewMode = 'list'"><span>☷</span>列表</button></div></div>
+        <div class="board-toolbar"><div class="toolbar-label"><Film :size="14" /><span>镜头序列</span><span class="toolbar-divider"></span><span class="subtle">{{ modelHint }}</span></div><div class="view-switch"><button type="button" :class="{ selected: workspaceMode === 'board' }" @click="workspaceMode = 'board'">分镜工作台</button><button type="button" :class="{ selected: workspaceMode === 'canvas' }" @click="workspaceMode = 'canvas'">关系画布</button><button v-if="workspaceMode === 'board'" :class="{ selected: viewMode === 'grid' }" @click="viewMode = 'grid'"><Layers3 :size="13" />卡片</button><button v-if="workspaceMode === 'board'" :class="{ selected: viewMode === 'list' }" @click="viewMode = 'list'"><span>☷</span>列表</button></div></div>
         <div v-if="loading" class="skeleton-list"><div v-for="i in 3" :key="i" class="skeleton-card"><div class="skeleton-line w-1/3"></div><div class="skeleton-image"></div><div class="skeleton-line w-3/4"></div></div></div>
         <template v-else>
-  <PlanPanel v-if="plan" :plan="plan" :busy="expanding" :progress="expandProgress" :existing-shots="shots.length" @confirm="confirmPlan" @cancel="cancelPlan" @update="updatePlan" />
+  <p v-if="platformWarning" role="status" class="plan-error">{{ platformWarning }}</p>
+  <div :inert="expanding" v-if="plan">
+  <PlanPanel :plan="plan" :busy="expanding" :progress="expandProgress" :existing-shots="shots.length" @confirm="confirmPlan" @cancel="cancelPlan" @update="updatePlan" />
+  </div>
   <template v-else>
+    <RelationCanvas v-if="workspaceMode === 'canvas'" :key="projectId ?? 'none'" :model-value="canvasModel" :characters="assetCharacters" @update:model-value="updateCanvas" @viewport-change="updateViewport" @edit-shot="openCanvasShot" @select-image="chooseCanvasImage" />
+    <template v-else>
     <ShotBoard :shots="shots" :model="model" :anchors="projectAnchors" :view-mode="viewMode" :refining-id="refiningId" :characters="assetCharacters" :lint-map="lintByShot" :lint-labels="lintLabels" @copy="copyPrompt" @copied="notify" @refine="refineShot" @upload="requestUpload" @remove-reference="removeReference" @remove="removeShot" @bind="openBinding" @inject-missing="injectMissing" @move="moveShot" @add="addShot" />
     <StoryboardStrip :shots="shots" :active-index="activeShotIndex" @select="scrollToShot" />
+    </template>
   </template>
 </template>
 <footer class="canvas-footer"><span>{{ saveLabel }}</span><button v-if="saveState === 'conflict'" class="conflict-reload" type="button" @click="reloadProject">加载最新版本</button><span v-else>所有更改均已同步 <Check :size="12" /></span></footer>
         <div class="mobile-cta">          <button type="button" class="mobile-cta-btn" :aria-expanded="drawerOpen" @click="drawerOpen = true">            <Sparkles :size="16" />打开创作面板          </button>        </div>
       </main>
-    </div><AssetCenter v-if="assetCenterOpen" @close="assetCenterOpen = false" @create="openEditor(null)" @edit="openEditor" @remove="removeCharacter" /><CharacterPicker v-if="bindingShot" :characters="assetCharacters" :selected="bindingShot.character_ids ?? []" :prompt="`${bindingShot.prompt}\n${bindingShot.runwayPrompt}`" @apply="applyBinding" @close="bindingShot = null" /><CharacterEditor v-if="editorOpen" :character="editingCharacter" :tags="assetTags" :saving="savingCharacter" :error="editorError" :create-tag="createTagFromEditor" @close="closeEditor" @save="saveCharacter" @references-changed="onReferencesChanged" /><RefineDialog v-if="refineCandidate" :before="refineCandidate.before" :after="refineCandidate.after" :instruction="refineCandidate.instruction" @apply="applyRefine" @cancel="cancelRefine" /><ExportDialog v-if="exportOpen" :shots="shots" :project-name="project" :model="model" :busy="exporting" :lint-summary="lintSummary" @close="exportOpen = false" @export="runExport" /><input ref="referenceInput" class="hidden-file" type="file" accept="image/png,image/jpeg,image/webp" @change="onReferenceSelected" /><LoginDialog v-if="!user && !bootstrapping" /><Transition><div v-if="toast" class="toast"><span><Check :size="14" /></span>{{ toast }}</div></Transition>
+    </div><RelationImagePicker v-if="imageNodeId" :disabled="imagePickerBusy" @select="applyCanvasImage" @close="imageNodeId = null" @busy="imagePickerBusy = $event" /><AssetCenter v-if="assetCenterOpen" @close="assetCenterOpen = false" @create="openEditor(null)" @edit="openEditor" @remove="removeCharacter" /><CharacterPicker v-if="bindingShot" :characters="assetCharacters" :selected="bindingShot.character_ids ?? []" :prompt="`${bindingShot.prompt}\n${bindingShot.runwayPrompt}`" @apply="applyBinding" @close="bindingShot = null" /><CharacterEditor v-if="editorOpen" :character="editingCharacter" :tags="assetTags" :saving="savingCharacter" :error="editorError" :create-tag="createTagFromEditor" @close="closeEditor" @save="saveCharacter" @references-changed="onReferencesChanged" /><RefineDialog v-if="refineCandidate" :before="refineCandidate.before" :after="refineCandidate.after" :instruction="refineCandidate.instruction" @apply="applyRefine" @cancel="cancelRefine" /><ExportDialog v-if="exportOpen" :shots="shots" :project-name="project" :model="model" :busy="exporting" :lint-summary="lintSummary" @close="exportOpen = false" @export="runExport" /><input ref="referenceInput" class="hidden-file" type="file" accept="image/png,image/jpeg,image/webp" @change="onReferenceSelected" /><LoginDialog v-if="!user && !bootstrapping" /><Transition><div v-if="toast" class="toast"><span><Check :size="14" /></span>{{ toast }}</div></Transition>
   </div>
 </template>

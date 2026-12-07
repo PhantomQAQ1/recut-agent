@@ -35,16 +35,16 @@ def verify_origin(request: Request) -> None:
     if not origin:
         return
     if origin not in {item.rstrip("/") for item in settings.allowed_origins}:
-        # 同源请求一律放行：Origin 与这次请求自己的 scheme+host 一致时，
-        # 说明请求就是本页面发出的，不可能是跨站伪造。
-        # 这样部署到任意域名（例如魔搭创空间的 xxx.ms.show）都不用再配白名单。
-        proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip() or request.url.scheme
-        host = (
-            (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
-            or request.headers.get("host")
-            or ""
-        )
-        if not (host and origin == f"{proto}://{host}".rstrip("/")):
+        # 不信任客户端提供的转发头。反向代理改变外部 scheme 或 Host 时，
+        # 必须将公开的前端 Origin 显式加入 APP_ALLOWED_ORIGINS。
+        host = request.headers.get("host") or ""
+        # ASGI 服务器可能已根据 X-Forwarded-Proto 改写 scope.scheme，
+        # 因此只要该头存在就不能再使用 scheme 推断同源。
+        if not (
+            "x-forwarded-proto" not in request.headers
+            and host
+            and origin == f"{request.url.scheme}://{host}".rstrip("/")
+        ):
             raise HTTPException(status_code=403, detail="请求来源不被允许")
 
 

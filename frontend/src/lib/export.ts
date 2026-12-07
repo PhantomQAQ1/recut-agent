@@ -97,7 +97,8 @@ export function toMarkdown(projectName: string, shots: Shot[], model: string): s
 }
 
 function csvCell(value: string): string {
-  const text = value.replace(/\r?\n/g, ' ')
+  const dangerous = /^[\t\r\n]/.test(value) || /^\s*[=+\-@]/.test(value)
+  const text = (dangerous ? `'${value}` : value).replace(/[\r\n]+/g, ' ')
   return /[",]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
 }
 

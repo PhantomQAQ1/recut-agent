@@ -135,6 +135,27 @@ class Handler(BaseHTTPRequestHandler):
     @staticmethod
     def _pick_response(body: str) -> dict:
         """按系统提示词判断当前是哪个环节，返回对应结构。"""
+        try:
+            request = json.loads(body)
+            messages = request.get("messages", [])
+            system = next((m.get("content", "") for m in messages if m.get("role") == "system"), "")
+            user = next((m.get("content", "") for m in messages if m.get("role") == "user"), "{}")
+            data = json.loads(user)
+        except (ValueError, TypeError, AttributeError):
+            system, data = "", {}
+        if "[STAGE:screenwriter]" in system or "[STAGE:director]" in system:
+            # 与包内演示 provider 共用合法的阶段数据。
+            import asyncio
+            from forward_agent.provider import MockProvider
+            return asyncio.run(MockProvider().chat_json(model="mock", messages=[{"content": system}]))
+        if "[STAGE:adapter-multi]" in system:
+            return {"cards": [{"index": card["index"], "prompts": {
+                platform: f"{platform}: {card.get('prompt', '')}"
+                for platform in data.get("platforms", [])
+            }} for card in data.get("cards", [])]}
+        if "[STAGE:adapter]" in system:
+            return {"cards": [{"index": card["index"], "prompt": f"{data.get('platform', '')} mock prompt {card['index']}"}
+                              for card in data.get("cards", [])]}
         if "镜头计划" in body and "不要写提示词" in body:
             return MOCK_PLAN
         if "只需把「这一镜」" in body or "只写第" in body:

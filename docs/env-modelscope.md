@@ -30,7 +30,7 @@
 | `REVERSE_ENGINE` | `builtin` | 先保持默认。`mcp` 是逐镜证据式分析，更准但每镜一次视觉调用，吃配额快 |
 | `REVERSE_MAX_SHOTS` | `8` | 只在 `REVERSE_ENGINE=mcp` 时生效 |
 | `MAX_UPLOAD_MB` | `200` | 默认 50。你之前两次逆向失败就是素材超 50MB；上传是流式落盘，改大不占内存 |
-| `APP_ALLOWED_ORIGINS` | `https://phantomcatqaq-recut-agent.ms.show` | 新版代码同源会自动放行，可留空；部署旧代码时必须配，否则登录报「请求来源不被允许」 |
+| `APP_ALLOWED_ORIGINS` | `https://your-space.ms.show` | 反向代理部署应填浏览器访问的公开来源；多个来源逗号分隔，配置替换默认列表 |
 
 ## 四、**不要**单独设置的变量（陷阱）
 
@@ -133,5 +133,5 @@ MAX_UPLOAD_MB=200
 | 逆向 503「需要视觉模型配置」 | `VISION_MODEL` 没配，或 Key 没复用成功 | 补 `VISION_MODEL`；不要单独设 `VISION_API_KEY` |
 | 逆向 400 `has no provider supported` | 视觉模型 ID 不在架 | 换成模型页带 API-Inference 闪电标的 |
 | 逆向 422「素材超过 50MB」 | 上传超限 | 调大 `MAX_UPLOAD_MB` 或压缩素材 |
-| 登录报「请求来源不被允许」 | 旧代码 + 未配白名单 | 升级代码，或配 `APP_ALLOWED_ORIGINS` |
+| 登录报「请求来源不被允许」 | 公开来源未配入白名单 | 将浏览器访问的完整来源加入 `APP_ALLOWED_ORIGINS` 并重启 |
 | 重启后账号和项目全没了 | 未配持久卷 | 检查 `APP_DB_URL` 是否四斜杠指向 `/mnt/workspace` |

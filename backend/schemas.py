@@ -104,6 +104,14 @@ class GenerateResponse(BaseModel):
 # --------------------------------------------------------------------------- #
 
 
+class OriginalPlanFields(BaseModel):
+    duration: str
+    scale: str
+    lens: str
+    move: str
+    purpose: str = ""
+
+
 class PlannedShot(BaseModel):
     index: int
     duration: str = Field(pattern=r"^\d{2}s$")
@@ -112,6 +120,7 @@ class PlannedShot(BaseModel):
     move: str
     purpose: str = ""
     agent_shot: Shot | None = None
+    original_plan: OriginalPlanFields | None = None
 
 
 class ShotPlan(BaseModel):

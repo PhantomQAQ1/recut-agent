@@ -117,7 +117,8 @@ def extract_keyframes(upload: SavedUpload) -> list[bytes]:
         interval = max(settings.frame_min_interval, duration / settings.max_frames)
     else:
         interval = settings.frame_min_interval * 2
-    interval = max(0.5, min(interval, 30.0))
+    # 已知时长时不能封顶，否则长视频仅采样开头 max_frames × 30 秒。
+    interval = max(0.5, interval)
 
     frames_dir = Path(tempfile.mkdtemp(prefix="recut-frames-"))
     try:
@@ -128,7 +129,7 @@ def extract_keyframes(upload: SavedUpload) -> list[bytes]:
             "-y",
             "-i", str(upload.path),
             # 均匀采样 + 限制最大宽度，既覆盖全片又控制 token 成本。
-            "-vf", f"fps=1/{interval:.2f},scale='min(768,iw)':-2",
+            "-vf", f"fps=1/{interval:.6f},scale='min(768,iw)':-2",
             "-frames:v", str(settings.max_frames),
             str(frames_dir / "frame-%02d.jpg"),
         ]

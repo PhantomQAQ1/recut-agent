@@ -4,12 +4,20 @@ from __future__ import annotations
 
 from uuid import uuid4
 
+import io
+from PIL import Image
 import pytest
 from fastapi.testclient import TestClient
 
 import main
 import repositories as repo
 import security
+
+def image_bytes(color="red"):
+    output = io.BytesIO()
+    Image.new("RGB", (1, 1), color).save(output, format="PNG")
+    return output.getvalue()
+
 
 PASSWORD = "correct-horse-battery"
 
@@ -120,7 +128,7 @@ def test_tag_fields_round_trip_and_missing_tag_warning(client):
 
 def test_v2_image_round_trip_for_shot_and_character(client):
     import base64
-    image = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    image = image_bytes()
     payload = {"version": 2, "images": [{"source_id": 9001, "mime": "image/png", "data": base64.b64encode(image).decode()}], "characters": [{"source_id": 9002, "name": "图片角色", "reference_image_ids": [9001]}], "projects": [{"name": "图片项目", "storyboard": {"shots": [{"reference_image_id": 9001}]}}]}
     result = client.post("/api/v1/data/import", json=payload)
     assert result.status_code == 200
@@ -140,9 +148,10 @@ def test_invalid_images_rejected_before_creating_assets(client):
 
 
 def test_export_only_referenced_uploads(client):
-    image = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
-    a = client.post("/api/v1/uploads", files={"file": ("a.png", image + b"a", "image/png")}).json()["id"]
-    b = client.post("/api/v1/uploads", files={"file": ("b.png", image + b"b", "image/png")}).json()["id"]
+    image = image_bytes()
+    other = image_bytes("blue")
+    a = client.post("/api/v1/uploads", files={"file": ("a.png", image, "image/png")}).json()["id"]
+    b = client.post("/api/v1/uploads", files={"file": ("b.png", other, "image/png")}).json()["id"]
     project = client.post("/api/v1/projects", json={"name": "白名单项目", "storyboard": {"shots": [{"reference_image_id": a}]}})
     assert project.status_code == 201
     result = client.get("/api/v1/data/export")
@@ -151,13 +160,60 @@ def test_export_only_referenced_uploads(client):
     assert [item["source_id"] for item in images] == [a]
     assert b not in [item["source_id"] for item in images]
     import hashlib
-    assert images[0]["bytes"] == len(image) + 1
-    assert images[0]["sha256"] == hashlib.sha256(image + b"a").hexdigest()
+    assert images[0]["bytes"] == len(image)
+    assert images[0]["sha256"] == hashlib.sha256(image).hexdigest()
+
+
+def test_canvas_image_and_character_round_trip(client):
+    import base64
+    image = image_bytes("green")
+    payload = {"version": 2, "images": [{"source_id": 80001, "mime": "image/png", "data": base64.b64encode(image).decode()}],
+               "characters": [{"source_id": 80002, "name": "画布角色"}],
+               "projects": [{"name": "画布项目", "storyboard": {"canvas": {"nodes": [
+                   {"id": "n", "characterId": 80002, "image": {"uploadId": 80001, "url": "https://evil.invalid/old"}},
+               ], "edges": []}}}]}
+    response = client.post("/api/v1/data/import", json=payload)
+    assert response.status_code == 200
+    assert response.json()["unresolved_references"] == 0
+    exported = client.get("/api/v1/data/export").json()
+    node = next(p for p in exported["projects"] if p["name"] == "画布项目")["storyboard"]["canvas"]["nodes"][0]
+    character = next(c for c in exported["characters"] if c["name"] == "画布角色")
+    assert node["characterId"] == character["source_id"]
+    image_id = node["image"]["uploadId"]
+    assert node["image"]["url"] == f"/api/v1/uploads/{image_id}"
+    assert any(i["source_id"] == image_id and base64.b64decode(i["data"]) == image for i in exported["images"])
+
+
+def test_canvas_unresolved_references_clear_without_touching_other_fields():
+    import data_port
+    original = {"canvas": {"nodes": [
+        {"characterId": True, "image": {"uploadId": True, "url": "/api/v1/uploads/1"}},
+        {"characterId": 2, "image": {"uploadId": 2, "url": "external"}},
+        {"characterId": None, "image": None}, "invalid",
+    ]}, "other": {"characterId": 2, "image": {"uploadId": 2}}}
+    result, unresolved = data_port._remap_storyboard(original, {1: 10}, {1: 20})
+    assert unresolved == 4
+    assert result["canvas"]["nodes"][0]["characterId"] is None
+    assert result["canvas"]["nodes"][0]["image"] is None
+    assert result["canvas"]["nodes"][1]["characterId"] is None
+    assert result["canvas"]["nodes"][1]["image"] is None
+    assert result["other"] == original["other"]
+    assert original["canvas"]["nodes"][0]["characterId"] is True
+
+
+def test_canvas_export_rejects_foreign_and_invalid_image_ids(client):
+    import db
+    import json
+    project = client.post("/api/v1/projects", json={"name": "画布安全", "storyboard": {}}).json()
+    for image_id in (True, 999999999):
+        with db.transaction() as conn:
+            conn.execute("UPDATE projects SET storyboard = ? WHERE id = ?", (json.dumps({"canvas": {"nodes": [{"image": {"uploadId": image_id}}]}}), project["id"]))
+        assert client.get("/api/v1/data/export").status_code == 422
 
 
 def test_image_digest_and_length_mismatch_rejected(client):
     import base64
-    image = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    image = image_bytes()
     data = base64.b64encode(image).decode()
     for fields in ({"bytes": 1}, {"sha256": "0" * 64}):
         result = client.post("/api/v1/data/import", json={"version": 2, "images": [{"source_id": 1, "mime": "image/png", "data": data, **fields}]})

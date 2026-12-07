@@ -10,12 +10,12 @@ import json
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 import repositories as repo
-from deps import require_user
+from deps import require_user, verify_origin
 
-router = APIRouter(prefix="/api/v1/projects", tags=["projects"])
+router = APIRouter(prefix="/api/v1/projects", tags=["projects"], dependencies=[Depends(verify_origin)])
 
 # 故事板正文（含提示词）单个项目上限，防止用超大 JSON 拖垮服务。
 MAX_STORYBOARD_BYTES = 512 * 1024
@@ -25,12 +25,30 @@ class ProjectCreate(BaseModel):
     name: str = Field(default="未命名项目", min_length=1, max_length=80)
     storyboard: dict[str, Any] | None = None
 
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("项目名不能为空")
+        return value
+
 
 class ProjectUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=80)
     storyboard: dict[str, Any] | None = None
     # 传了就做乐观锁：版本不匹配返回 409 并带上 current_version
     expected_version: int | None = Field(default=None, ge=1)
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            raise ValueError("项目名不能为空")
+        return value
 
 
 def _check_storyboard(storyboard: dict[str, Any] | None) -> None:

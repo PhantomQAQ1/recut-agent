@@ -341,27 +341,38 @@ async def expand_storyboard_shot(
 ) -> ExpandShotResponse:
     """B4 阶段二：把计划中的某一镜展开成完整分镜（前端并发调用）。
 
-    计划里的 `agent_shot` 是「计划阶段就带回来的卡片」，它的 prompt 来自
-    Agent 的 video 字段（只写动作与运镜）。旧项目里存下来的更是只有一句话，
-    所以这里统一过一遍 `prompt_builder.apply`：半成品重新拼装，完整文案只补锚点。
+    原始计划快照一致时复用卡片；修改过或缺少快照时重新展开，
+    不将可能冲突的旧提示词拼进新文案。
     """
     try:
         selected = next((item for item in payload.plan.shots if item.index == payload.index), None)
+        if selected is None:
+            raise ValidationRejected(f"镜头计划中不存在第 {payload.index} 镜")
         anchors = anchor_kit.anchor_tokens(
             anchor_kit.resolve(
                 payload.character_anchors, payload.anchors, payload.character_ids
             )
         )
-        if selected and selected.agent_shot:
-            shot = selected.agent_shot.model_copy(update={"id": selected.index, "duration": selected.duration, "scale": selected.scale, "lens": selected.lens, "move": selected.move})
-            shot = prompt_builder.apply(
-                shot, anchors=anchors, style=payload.style, platform=payload.model
-            )
+        original = selected.agent_shot
+        fields = ("duration", "scale", "lens", "move", "purpose")
+        if original and selected.original_plan:
+            changed = any(getattr(selected, field) != getattr(selected.original_plan, field) for field in fields)
+        elif original:
+            # 老卡片没有 purpose 快照，不能从 description 推断是否编辑过。
+            changed = True
         else:
+            changed = True
+        if original and not changed:
+            shot = prompt_builder.apply(original.model_copy(update={"id": selected.index}),
+                                        anchors=anchors, style=payload.style, platform=payload.model)
+        else:
+            if original and not settings.llm_ready:
+                raise ValidationRejected("计划已修改或旧计划缺少原始快照，请配置模型后重新展开；原卡片仍保存在计划中。")
             shot = await storyboard.expand_shot(payload)
-            shot = prompt_builder.apply(
-                shot, anchors=anchors, style=payload.style, platform=payload.model
-            )
+            shot = shot.model_copy(update={"id": selected.index, "duration": selected.duration,
+                                           "scale": selected.scale, "lens": selected.lens,
+                                           "move": selected.move, "platform_prompts": {}, "platform_source": ""})
+            shot = prompt_builder.apply(shot, anchors=anchors, style=payload.style, platform=payload.model)
     except AppError as exc:
         logger.warning("展开第 %s 镜失败（user=%s）：%s", payload.index, user.id, exc)
         raise _http_error(exc) from exc

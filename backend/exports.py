@@ -149,12 +149,20 @@ CSV_COLUMNS = [
 ]
 
 
+def _csv_safe_cell(value: Any) -> str:
+    text = str(value) if value is not None else ""
+    # Spreadsheet apps may ignore leading whitespace before interpreting a formula.
+    if text.startswith(("\t", "\r", "\n")) or re.match(r"^\s*[=+\-@]", text):
+        return "'" + text
+    return text
+
+
 def _shots_csv(shots: list[dict[str, Any]]) -> str:
     buffer = io.StringIO()
     writer = csv.writer(buffer)
     writer.writerow(CSV_COLUMNS)
     for index, shot in enumerate(shots, start=1):
-        writer.writerow([
+        writer.writerow([_csv_safe_cell(value) for value in [
             index,
             shot.get("title", ""),
             shot.get("duration", ""),
@@ -166,7 +174,7 @@ def _shots_csv(shots: list[dict[str, Any]]) -> str:
             shot.get("runwayPrompt", ""),
             shot.get("palette", ""),
             shot.get("scene", ""),
-        ])
+        ]])
     return "\ufeff" + buffer.getvalue()  # BOM，Excel 直接打开不乱码
 
 

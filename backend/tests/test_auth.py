@@ -225,7 +225,7 @@ def test_foreign_origin_is_rejected(client):
 def test_same_origin_is_allowed_without_allowlist(client):
     """部署到陌生域名时，同源请求不该被白名单误伤。
 
-    白名单默认只有 localhost:5173；魔搭创空间这类新域名靠"Origin == 本请求 host"放行。
+    直连请求的 Origin 与本请求 scheme 和 host 一致时可放行。
     """
     make_user("origin-same@example.com")
     response = client.post(
@@ -236,8 +236,8 @@ def test_same_origin_is_allowed_without_allowlist(client):
     assert response.status_code == 200
 
 
-def test_same_origin_behind_proxy_is_allowed(client):
-    """反向代理场景：Origin 与 X-Forwarded-Host 一致时也应放行。"""
+def test_unconfigured_forwarded_origin_is_rejected(client):
+    """客户端提供的转发头不能证明来源可信。"""
     make_user("origin-proxy@example.com")
     response = client.post(
         "/api/v1/auth/login",
@@ -248,7 +248,7 @@ def test_same_origin_behind_proxy_is_allowed(client):
             "X-Forwarded-Host": "demo.ms.show",
         },
     )
-    assert response.status_code == 200
+    assert response.status_code == 403
 
 
 def test_bootstrap_status_exposes_counts_without_credentials(client):

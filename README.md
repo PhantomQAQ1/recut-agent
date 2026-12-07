@@ -73,6 +73,9 @@ $env:LLM_API_KEY="mock-key"; $env:LLM_BASE_URL="http://127.0.0.1:8899/v1"
 | `APP_SESSION_TTL_HOURS` / `APP_SESSION_REMEMBER_DAYS` | 12 / 30 | 会话时长与"记住我"时长 |
 | `APP_MAX_LOGIN_ATTEMPTS` / `APP_LOCKOUT_MINUTES` | 5 / 15 | 连续失败锁定策略 |
 | `APP_COOKIE_SECURE` | `false` | 生产环境走 HTTPS 时必须改为 `true` |
+| `APP_ALLOWED_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | 允许的前端来源，逗号分隔；反向代理部署须加入浏览器访问的完整公开来源 |
+
+反向代理部署时，例如设置 `APP_ALLOWED_ORIGINS=https://your-space.ms.show`，多来源用逗号分隔；该配置替换默认列表。`X-Forwarded-Host`/`X-Forwarded-Proto` 不用于自动放行（ASGI 服务器可能改写 scheme，因此含 `X-Forwarded-Proto` 的请求也需配置来源）。直连同源请求仍可自动放行。代理必须校验并覆盖客户端传入的 Host 等转发头、限制后端直连；不要使用不可信的 Host 来识别站点。无 Origin 的请求仍按原行为放行，不能将此检查作为非浏览器客户端的鉴权机制。
 
 ## 测试
 
@@ -166,6 +169,7 @@ docker run --rm -p 7860:7860 `
 | `LLM_BASE_URL` / `LLM_MODEL` | 默认 `https://api.deepseek.com/v1` / `deepseek-chat` |
 | `VISION_API_KEY` / `VISION_MODEL` | 视频/图片反推用，可留空 |
 | `APP_COOKIE_SECURE` | 创空间是 HTTPS，**必须设为 `true`** |
+| `APP_ALLOWED_ORIGINS` | 设置为浏览器地址栏中的公开来源，例如 `https://your-space.ms.show`；多个来源用逗号分隔 |
 | `AUTH_BOOTSTRAP_EMAIL` | 首个管理员的邮箱 |
 | `AUTH_BOOTSTRAP_PASSWORD` | 首个管理员的密码（≥10 位；登录后请立刻在界面里改掉） |
 

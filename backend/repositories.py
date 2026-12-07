@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -463,11 +464,41 @@ def _validate_character_references(conn, user_id: int, storyboard: dict[str, Any
             raise ValidationRejected("角色不存在或不属于当前用户")
 
 
+def _normalize_canvas_references(conn, user_id: int, storyboard: dict[str, Any]) -> dict[str, Any]:
+    """校验画布引用并重建可信图片 URL；不修改调用方对象。"""
+    result = deepcopy(storyboard)
+    canvas = result.get("canvas")
+    if canvas is None:
+        return result
+    if not isinstance(canvas, dict) or not isinstance(canvas.get("nodes"), list):
+        raise ValidationRejected("画布节点格式无效")
+    for node in canvas["nodes"]:
+        if not isinstance(node, dict):
+            raise ValidationRejected("画布节点格式无效")
+        character_id = node.get("characterId")
+        if character_id is not None:
+            if type(character_id) is not int or character_id <= 0:
+                raise ValidationRejected("画布角色引用格式无效")
+            if conn.execute("SELECT 1 FROM characters WHERE id = ? AND user_id = ?", (character_id, user_id)).fetchone() is None:
+                raise ValidationRejected("画布角色不存在或不属于当前用户")
+        image = node.get("image")
+        if image is not None:
+            if not isinstance(image, dict):
+                raise ValidationRejected("画布图片引用格式无效")
+            upload_id = image.get("uploadId")
+            if type(upload_id) is not int or upload_id <= 0:
+                raise ValidationRejected("画布图片引用格式无效")
+            if conn.execute("SELECT 1 FROM uploads WHERE id = ? AND user_id = ?", (upload_id, user_id)).fetchone() is None:
+                raise ValidationRejected("画布图片不存在或不属于当前用户")
+            image["url"] = f"/api/v1/uploads/{upload_id}"
+    return result
+
+
 def create_project(user_id: int, name: str, storyboard: dict[str, Any] | None = None) -> Project:
     now = db.now_iso()
-    payload = json.dumps(storyboard or {}, ensure_ascii=False)
     with db.transaction() as conn:
         _validate_character_references(conn, user_id, storyboard or {})
+        payload = json.dumps(_normalize_canvas_references(conn, user_id, storyboard or {}), ensure_ascii=False)
         cursor = conn.execute(
             """
             INSERT INTO projects (user_id, name, storyboard, created_at, updated_at)
@@ -543,6 +574,8 @@ def update_project(
             raise VersionConflictError("该项目已被其他窗口修改，请刷新后重试", int(current["version"]))
         if storyboard is not None:
             _validate_character_references(conn, user_id, storyboard)
+            normalized = _normalize_canvas_references(conn, user_id, storyboard)
+            params[assignments.index("storyboard = ?")] = json.dumps(normalized, ensure_ascii=False)
         cursor = conn.execute(f"UPDATE projects SET {', '.join(assignments)} {where}", params)
         if cursor.rowcount == 0:
             current = conn.execute(

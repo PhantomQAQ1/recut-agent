@@ -8,31 +8,34 @@
  * 微调采用、展开填充、绑定角色……），快照方案能一次性覆盖所有入口。
  */
 
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import type { Shot } from '../lib/types'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
 
-export function useHistory(
-  source: () => Shot[],
-  restore: (shots: Shot[]) => void,
+export function useHistory<T>(
+  source: () => T,
+  restore: (value: T) => void,
   limit = 50,
 ) {
-  const past = ref<Shot[][]>([])
-  const future = ref<Shot[][]>([])
+  const past = shallowRef<T[]>([])
+  const future = shallowRef<T[]>([])
   let applying = false
   let timer: number | undefined
+  const pending = ref(false)
   let last = clone(source())
 
   function reset() {
     window.clearTimeout(timer)
+    pending.value = false
     past.value = []
     future.value = []
     last = clone(source())
   }
 
   function commit() {
-    if (applying) return
+    window.clearTimeout(timer)
+    pending.value = false
+    if (applying || JSON.stringify(last) === JSON.stringify(source())) return
     past.value = [...past.value, last].slice(-limit)
     future.value = []
     last = clone(source())
@@ -43,21 +46,23 @@ export function useHistory(
     () => {
       if (applying) return
       window.clearTimeout(timer)
+      pending.value = true
+      future.value = []
       timer = window.setTimeout(commit, 700)
     },
-    { deep: true },
+    { deep: true, flush: 'sync' },
   )
 
-  function apply(next: Shot[]) {
+  function apply(next: T) {
     applying = true
     restore(clone(next))
     last = clone(next)
-    window.setTimeout(() => {
-      applying = false
-    }, 0)
+    applying = false
   }
 
   function undo() {
+    // The watch callback can still be queued when the user immediately presses undo.
+    if (pending.value || JSON.stringify(last) !== JSON.stringify(source())) commit()
     const previous = past.value[past.value.length - 1]
     if (!previous) return false
     past.value = past.value.slice(0, -1)
@@ -67,6 +72,7 @@ export function useHistory(
   }
 
   function redo() {
+    if (pending.value || JSON.stringify(last) !== JSON.stringify(source())) commit()
     const next = future.value[future.value.length - 1]
     if (!next) return false
     future.value = future.value.slice(0, -1)
@@ -75,7 +81,7 @@ export function useHistory(
     return true
   }
 
-  const canUndo = computed(() => past.value.length > 0)
+  const canUndo = computed(() => pending.value || past.value.length > 0)
   const canRedo = computed(() => future.value.length > 0)
 
   onBeforeUnmount(() => window.clearTimeout(timer))

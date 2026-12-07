@@ -163,10 +163,11 @@ def test_shot_accepts_character_ids_but_model_cannot_inject_them():
 # C1 上传
 # --------------------------------------------------------------------------- #
 
-PNG_1X1 = bytes.fromhex(
-    "89504e470d0a1a0a0000000d494844520000000100000001080600000"
-    "01f15c4890000000d4944415478da63f8ffff3f0005fe02fea735d3a40000000049454e44ae426082"
-)
+from PIL import Image
+
+_png = io.BytesIO()
+Image.new("RGB", (1, 1), "red").save(_png, format="PNG")
+PNG_1X1 = _png.getvalue()
 
 
 def upload(client: TestClient, data: bytes, mime: str = "image/png", name: str = "a.png"):
@@ -194,6 +195,26 @@ def test_upload_dedupes_and_serves_bytes(client):
 def test_upload_rejects_wrong_type(client):
     response = upload(client, b"not an image", mime="application/pdf", name="a.pdf")
     assert response.status_code == 422
+
+
+def test_duplicate_upload_repairs_missing_and_rejects_corrupt_file(client):
+    import hashlib
+    import uploads
+
+    first = upload(client, PNG_1X1).json()
+    path = uploads.upload_root() / (hashlib.sha256(PNG_1X1).hexdigest() + ".png")
+    path.unlink()
+    assert upload(client, PNG_1X1).json()["id"] == first["id"]
+    assert path.read_bytes() == PNG_1X1
+    path.write_bytes(b"corrupt")
+    assert upload(client, PNG_1X1).status_code == 422
+    path.write_bytes(PNG_1X1)
+
+
+def test_upload_rejects_corrupt_and_mismatched_image(client):
+    assert upload(client, PNG_1X1[:-10]).status_code == 422
+    assert upload(client, PNG_1X1, mime="image/jpeg").status_code == 422
+    assert upload(client, b"\x89PNG\r\n\x1a\n" + b"\x00" * 30).status_code == 422
 
 
 def test_upload_is_private(client):

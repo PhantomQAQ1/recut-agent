@@ -41,13 +41,11 @@ MAX_IMAGE_TOTAL = 20 * 1024 * 1024
 
 
 def _valid_image(data: bytes, mime: str) -> bool:
-    if mime == "image/png":
-        return len(data) >= 24 and data.startswith(b"\x89PNG\r\n\x1a\n") and data[12:16] == b"IHDR"
-    if mime == "image/jpeg":
-        return len(data) >= 4 and data.startswith(b"\xff\xd8\xff") and data.endswith(b"\xff\xd9")
-    if mime == "image/webp":
-        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
-    return False
+    try:
+        uploads.validate_image(data, mime)
+        return True
+    except ValueError:
+        return False
 
 
 def _decode_images(items: Any) -> list[tuple[int, str, bytes]]:
@@ -107,6 +105,28 @@ def _remap_storyboard(value: dict[str, Any], mapping: dict[int, int], image_mapp
             if target is None:
                 unresolved += 1
 
+    canvas = result.get("canvas")
+    if isinstance(canvas, dict) and isinstance(canvas.get("nodes"), list):
+        for node in canvas["nodes"]:
+            if not isinstance(node, dict):
+                continue
+            character = node.get("characterId")
+            if character is not None:
+                target = mapping.get(character) if type(character) is int else None
+                node["characterId"] = target
+                if target is None:
+                    unresolved += 1
+            image = node.get("image")
+            if image is not None:
+                source = image.get("uploadId") if isinstance(image, dict) else None
+                target = (image_mapping or {}).get(source) if type(source) is int else None
+                if target is None:
+                    node["image"] = None
+                    unresolved += 1
+                else:
+                    image["uploadId"] = target
+                    image["url"] = f"/api/v1/uploads/{target}"
+
     rewrite(result)
     for shot in result.get("shots", []) if isinstance(result.get("shots"), list) else []:
         rewrite(shot)
@@ -161,6 +181,16 @@ def export_data(user=Depends(require_user)) -> dict[str, Any]:
             plan = storyboard.get("plan")
             if isinstance(plan, dict) and isinstance(plan.get("shots"), list):
                 nodes.extend(shot.get("agent_shot") for shot in plan["shots"] if isinstance(shot, dict))
+            canvas = storyboard.get("canvas")
+            if isinstance(canvas, dict) and isinstance(canvas.get("nodes"), list):
+                for node in canvas["nodes"]:
+                    if not isinstance(node, dict) or node.get("image") is None:
+                        continue
+                    image = node["image"]
+                    image_id = image.get("uploadId") if isinstance(image, dict) else None
+                    if type(image_id) is not int or image_id <= 0:
+                        raise ValidationRejected("项目图片引用无效，无法完整导出")
+                    image_ids.add(image_id)
             for node in nodes:
                 if isinstance(node, dict) and node.get("reference_image_id") is not None:
                     image_id = node["reference_image_id"]
@@ -239,130 +269,146 @@ def import_data(payload: dict[str, Any], user=Depends(require_user)) -> ImportRe
             refs = item.get("reference_image_ids", [])
             if not isinstance(refs, list) or len(refs) > character_references.MAX_REFERENCES or any(type(ref) is not int or ref <= 0 for ref in refs) or len(set(refs)) != len(refs):
                 raise ValidationRejected("角色参考图列表无效")
-    image_mapping: dict[int, int] = {}
-    for source, mime, data in decoded_images:
-        digest = hashlib.sha256(data).hexdigest()
-        path = uploads.upload_root() / f"{digest}{uploads.ALLOWED[mime]}"
-        if path.is_symlink():
-            raise ValidationRejected("图片存储路径无效")
-        if not path.exists():
-            path.write_bytes(data)
-        else:
-            with path.open("rb") as stream:
-                existing_data = stream.read(uploads.MAX_BYTES + 1)
-            if existing_data != data:
-                raise ValidationRejected("图片存储文件冲突")
+    # One database write lock covers every imported row and file publication.
+    # Only files created by this import are candidates for rollback cleanup.
+    import json
+    import os
+    import presets
+
+    created_files = []
+    try:
         with db.transaction() as conn:
-            row = conn.execute("SELECT id FROM uploads WHERE user_id = ? AND sha256 = ?", (user.id, digest)).fetchone()
-            if row is None:
-                width, height = uploads._image_size(data)
-                cursor = conn.execute("INSERT INTO uploads (user_id, sha256, mime, bytes, width, height, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (user.id, digest, mime, len(data), width, height, db.now_iso()))
-                image_mapping[source] = int(cursor.lastrowid)
-            else:
-                image_mapping[source] = int(row["id"])
+            image_mapping: dict[int, int] = {}
+            for source, mime, data in decoded_images:
+                digest = hashlib.sha256(data).hexdigest()
+                try:
+                    path, created = uploads.publish_image(data, mime)
+                except ValueError as exc:
+                    raise ValidationRejected("图片存储路径或文件无效") from exc
+                if created:
+                    created_files.append((path, digest, mime))
+                row = conn.execute("SELECT id, mime, bytes FROM uploads WHERE user_id = ? AND sha256 = ?", (user.id, digest)).fetchone()
+                if row is None:
+                    width, height = uploads._image_size(data)
+                    cursor = conn.execute("INSERT INTO uploads (user_id, sha256, mime, bytes, width, height, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (user.id, digest, mime, len(data), width, height, db.now_iso()))
+                    image_mapping[source] = int(cursor.lastrowid)
+                else:
+                    if row["mime"] != mime or row["bytes"] != len(data):
+                        raise ValidationRejected("图片存储元数据冲突")
+                    image_mapping[source] = int(row["id"])
 
-    # 1) 标签：按归一化名字去重，已存在就复用
-    tag_ids: dict[str, int] = {assets.normalize_key(tag.name): tag.id for tag in assets.list_tags(user.id)}
-    created_tags = 0
-    warnings: list[str] = []
-    for item in tags_in:
-        if not isinstance(item, dict):
-            continue
-        name = str(item.get("name") or "").strip()
-        if not name:
-            continue
-        try:
-            tag, created = assets.create_tag(
-                user.id,
-                name=name,
-                category=str(item.get("category") or "character"),
-                tone=str(item.get("tone") or "neutral"),
-                prompt_token=str(item.get("prompt_token") or ""),
-                lock_level=item.get("lock_level"),
-                anchor_enabled=item.get("anchor_enabled", True) is True,
-            )
-        except AppError:
-            warnings.append(f"标签「{name}」无效，未导入。")
-            continue
-        tag_ids[assets.normalize_key(name)] = tag.id
-        created_tags += int(created)
+            tag_ids = {row["name_key"]: row["id"] for row in conn.execute("SELECT id, name_key FROM tags WHERE user_id = ?", (user.id,))}
+            created_tags = 0
+            warnings: list[str] = []
+            for item in tags_in:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or "").strip()
+                if not name:
+                    continue
+                display = assets.clean_name(name)
+                category = str(item.get("category") or "character")
+                tone = str(item.get("tone") or "neutral")
+                token = assets.clean_name(str(item.get("prompt_token") or ""))
+                level = item.get("lock_level") or presets.default_lock_level(category)
+                if not display or len(display) > 24 or category not in presets.TAG_CATEGORIES or tone not in presets.TAG_TONES or level not in presets.TAG_LOCK_LEVELS or len(token) > 120:
+                    warnings.append(f"标签「{name}」无效，未导入。")
+                    continue
+                key = assets.normalize_key(display)
+                if key not in tag_ids:
+                    now = db.now_iso()
+                    cursor = conn.execute("INSERT INTO tags (user_id, name, name_key, category, tone, prompt_token, lock_level, anchor_enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (user.id, display, key, category, tone, token, level, int(item.get("anchor_enabled", True) is True), now, now))
+                    tag_ids[key] = int(cursor.lastrowid)
+                    created_tags += 1
 
-    # 2) 角色：同名跳过
-    existing_characters = {assets.normalize_key(item.name) for item in assets.list_characters(user.id)}
-    created_characters = 0
-    skipped_characters: list[str] = []
-    character_mapping: dict[int, int] = {}
-    for item in characters_in:
-        if not isinstance(item, dict):
-            continue
-        name = str(item.get("name") or "").strip()
-        if not name:
-            continue
-        key = assets.normalize_key(name)
-        if key in existing_characters:
-            skipped_characters.append(name)
-            continue
-        raw_tags = item.get("tags") or []
-        if not isinstance(raw_tags, list):
-            warnings.append(f"角色「{name}」的标签格式无效。")
-            raw_tags = []
-        tag_names = [str(tag).strip() for tag in raw_tags]
-        linked = [tag_ids[assets.normalize_key(tag)] for tag in tag_names if assets.normalize_key(tag) in tag_ids]
-        for tag in tag_names:
-            if assets.normalize_key(tag) not in tag_ids:
-                warnings.append(f"角色「{name}」的标签「{tag}」未找到。")
-        try:
-            character = assets.create_character(
-                user.id,
-                name=name,
-                role_label=str(item.get("role_label") or "")[:80],
-                description=str(item.get("description") or "")[:500],
-                prompt_anchor=str(item.get("prompt_anchor") or "")[:500],
-                tone=str(item.get("tone") or "amber"),
-                tag_ids=linked,
-            )
-        except AppError:
-            warnings.append(f"角色「{name}」无效，未导入。")
-            continue
-        existing_characters.add(key)
-        if version == 2:
-            character_mapping[item["source_id"]] = character.id
-            with db.transaction() as conn:
-                for source in item.get("reference_image_ids", []):
-                    target = image_mapping.get(source)
-                    if target is None:
-                        warnings.append(f"角色「{name}」的参考图未找到。")
-                    else:
-                        conn.execute("INSERT OR IGNORE INTO character_references (character_id, upload_id, created_at) VALUES (?, ?, ?)", (character.id, target, db.now_iso()))
-        created_characters += 1
+            existing_characters = {row["name_key"] for row in conn.execute("SELECT name_key FROM characters WHERE user_id = ?", (user.id,))}
+            created_characters = 0
+            skipped_characters: list[str] = []
+            character_mapping: dict[int, int] = {}
+            for item in characters_in:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or "").strip()
+                if not name:
+                    continue
+                display = assets.clean_name(name)
+                key = assets.normalize_key(display)
+                if key in existing_characters:
+                    skipped_characters.append(name)
+                    continue
+                raw_tags = item.get("tags") or []
+                if not isinstance(raw_tags, list):
+                    warnings.append(f"角色「{name}」的标签格式无效。")
+                    raw_tags = []
+                tag_names = [str(tag).strip() for tag in raw_tags]
+                linked = {tag_ids[assets.normalize_key(tag)] for tag in tag_names if assets.normalize_key(tag) in tag_ids}
+                for tag in tag_names:
+                    if assets.normalize_key(tag) not in tag_ids:
+                        warnings.append(f"角色「{name}」的标签「{tag}」未找到。")
+                tone = str(item.get("tone") or "amber")
+                if not display or len(display) > 40 or tone not in presets.TAG_TONES:
+                    warnings.append(f"角色「{name}」无效，未导入。")
+                    continue
+                now = db.now_iso()
+                cursor = conn.execute("INSERT INTO characters (user_id, name, name_key, role_label, description, consistency, prompt_anchor, tone, version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, 1, ?, ?)", (user.id, display, key, assets.clean_name(str(item.get("role_label") or "")[:80]), str(item.get("description") or "")[:500].strip(), str(item.get("prompt_anchor") or "")[:500].strip(), tone, now, now))
+                character_id = int(cursor.lastrowid)
+                for tag_id in linked:
+                    conn.execute("INSERT INTO character_tags (character_id, tag_id, created_at) VALUES (?, ?, ?)", (character_id, tag_id, now))
+                existing_characters.add(key)
+                if version == 2:
+                    character_mapping[item["source_id"]] = character_id
+                    for source in item.get("reference_image_ids", []):
+                        target = image_mapping.get(source)
+                        if target is None:
+                            warnings.append(f"角色「{name}」的参考图未找到。")
+                        else:
+                            conn.execute("INSERT OR IGNORE INTO character_references (character_id, upload_id, created_at) VALUES (?, ?, ?)", (character_id, target, now))
+                created_characters += 1
 
-    # 3) 项目：同名的跳过
-    existing_projects = {str(item["name"]) for item in repo.list_projects(user.id)}
-    created_projects = 0
-    unresolved_references = 0
-    skipped_projects: list[str] = []
-    for item in projects_in:
-        if not isinstance(item, dict):
-            continue
-        name = str(item.get("name") or "").strip() or "未命名项目"
-        if name in existing_projects:
-            skipped_projects.append(name)
-            continue
-        storyboard = item.get("storyboard")
-        if not isinstance(storyboard, dict):
-            storyboard = {}
-        storyboard, unresolved = _remap_storyboard(storyboard, character_mapping, image_mapping)
-        unresolved_references += unresolved
-        repo.create_project(user.id, name[:80], storyboard)
-        existing_projects.add(name)
-        created_projects += 1
+            existing_projects = {row["name"] for row in conn.execute("SELECT name FROM projects WHERE user_id = ?", (user.id,))}
+            created_projects = 0
+            unresolved_references = 0
+            skipped_projects: list[str] = []
+            for item in projects_in:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or "").strip() or "未命名项目"
+                stored_name = name[:80]
+                if stored_name in existing_projects:
+                    skipped_projects.append(name)
+                    continue
+                storyboard = item.get("storyboard")
+                if not isinstance(storyboard, dict):
+                    storyboard = {}
+                storyboard, unresolved = _remap_storyboard(storyboard, character_mapping, image_mapping)
+                unresolved_references += unresolved
+                repo._validate_character_references(conn, user.id, storyboard)
+                now = db.now_iso()
+                conn.execute("INSERT INTO projects (user_id, name, storyboard, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", (user.id, stored_name, json.dumps(storyboard, ensure_ascii=False), now, now))
+                existing_projects.add(stored_name)
+                created_projects += 1
 
-    return ImportResult(
-        created_projects=created_projects,
-        created_characters=created_characters,
-        created_tags=created_tags,
-        skipped_projects=skipped_projects,
-        skipped_characters=skipped_characters,
-        unresolved_references=unresolved_references,
-        warnings=warnings + (["未映射的角色或图片引用已清除，请重新关联。"] if unresolved_references else []),
-    )
+        return ImportResult(
+            created_projects=created_projects, created_characters=created_characters,
+            created_tags=created_tags, skipped_projects=skipped_projects,
+            skipped_characters=skipped_characters, unresolved_references=unresolved_references,
+            warnings=warnings + (["未映射的角色或图片引用已清除，请重新关联。"] if unresolved_references else []),
+        )
+    except BaseException:
+        # Reacquire the writer lock after rollback (including commit failures). Never
+        # remove an existing file or one now referenced by any user's upload row.
+        if created_files:
+            try:
+                with db.transaction() as conn:
+                    for path, digest, mime in created_files:
+                        if conn.execute("SELECT 1 FROM uploads WHERE sha256 = ? AND mime = ? LIMIT 1", (digest, mime)).fetchone() is None:
+                            try:
+                                if not path.is_symlink():
+                                    os.unlink(path)
+                            except FileNotFoundError:
+                                pass
+            except Exception:
+                # Cleanup failure must not hide the original import error.
+                import logging
+                logging.getLogger(__name__).exception("导入失败后清理图片失败")
+        raise

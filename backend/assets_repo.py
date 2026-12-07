@@ -761,6 +761,18 @@ def delete_character(user_id: int, character_id: int) -> bool:
                     raise ConflictError("项目镜头角色绑定格式无效，不能确认角色引用")
                 if character_id in (shot.get("character_ids") or []):
                     used_by.append({"project_id": project["id"], "project_name": project["name"], "scope": "shot", "shot_id": shot.get("id")})
+            canvas = doc.get("canvas")
+            if canvas is not None:
+                if not isinstance(canvas, dict) or not isinstance(canvas.get("nodes"), list):
+                    raise ConflictError("画布节点格式无效，不能确认角色引用")
+                for node in canvas["nodes"]:
+                    if not isinstance(node, dict):
+                        raise ConflictError("画布节点格式无效，不能确认角色引用")
+                    node_character = node.get("characterId")
+                    if node_character is not None and (type(node_character) is not int or node_character <= 0):
+                        raise ConflictError("画布角色引用格式无效，不能确认角色引用")
+                    if node_character == character_id:
+                        used_by.append({"project_id": project["id"], "project_name": project["name"], "scope": "canvas", "node_id": node.get("id")})
             plan = doc.get("plan")
             if isinstance(plan, dict) and isinstance(plan.get("shots"), list):
                 for planned in plan["shots"]:
