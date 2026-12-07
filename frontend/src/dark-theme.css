@@ -1,0 +1,71 @@
+:root {
+  color-scheme: dark;
+  --ui-surface-raised: #10151e;
+  --ui-surface-field: #0a101a;
+  --ui-border: #2a3444;
+  --ui-text: #e2e8f0;
+  --ui-radius-panel: 14px;
+  --ui-radius-field: 8px;
+  --ui-shadow-panel: 0 18px 48px #0009;
+  --ui-focus: #fbbf24;
+  --ui-focus-ring: #f59e0b30;
+  --ui-scroll-thumb: #606775;
+}
+
+/* Keep the page width when a modal locks scrolling. Overlay scrollbars take no space. */
+html { scrollbar-gutter: stable; }
+
+/* Touch devices and forced-colors mode keep their platform scrollbars. */
+@media (hover: hover) and (pointer: fine) and (forced-colors: none) {
+  @supports selector(::-webkit-scrollbar) {
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--ui-scroll-thumb); border-radius: 999px; }
+    ::-webkit-scrollbar-thumb:hover { background: #818999; }
+    ::-webkit-scrollbar-thumb:active { background: #a3abbb; }
+  }
+
+  @supports not selector(::-webkit-scrollbar) {
+    * { scrollbar-width: thin; scrollbar-color: var(--ui-scroll-thumb) transparent; }
+  }
+}
+
+.project-menu, .user-dropdown, .login-card, .sheet-card, .asset-center {
+  background: var(--ui-surface-raised);
+  border-color: var(--ui-border);
+  border-radius: var(--ui-radius-panel);
+  box-shadow: var(--ui-shadow-panel);
+}
+
+/* Menus must overflow instead of compressing their rows to fit. */
+.project-menu > button { flex: none; }
+.asset-center-body { min-height: 0; overscroll-behavior: contain; }
+.asset-center-head, .asset-center-foot, .sheet-head, .sheet-actions { flex-shrink: 0; }
+
+.select-wrap select, .login-field input, .sheet-field :is(input, textarea, select),
+.asset-search, .idea-input {
+  background: var(--ui-surface-field);
+  border-color: var(--ui-border);
+  border-radius: var(--ui-radius-field);
+}
+
+:is(input, textarea, select, button, a[href]):focus-visible {
+  outline: 2px solid var(--ui-focus);
+  outline-offset: 2px;
+}
+
+:is(input, textarea, select):focus-visible {
+  outline-offset: -2px;
+}
+
+.asset-search:focus-within {
+  border-color: var(--ui-focus);
+  box-shadow: 0 0 0 3px var(--ui-focus-ring);
+}
+
+.asset-search input:focus-visible { outline: none; }
+
+@media (forced-colors: active) {
+  :root { --ui-focus: Highlight; }
+  .asset-search:focus-within { outline: 2px solid Highlight; }
+}

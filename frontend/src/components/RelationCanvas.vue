@@ -303,7 +303,7 @@ button, input, textarea, select { font: inherit; }
 .connect-hint { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; margin: 0; padding: 7px 10px 7px 14px; border: 1px solid #3a3f68; border-radius: 999px; background: #171a2ee6; color: #ccd2ff; font-size: 11px; box-shadow: 0 12px 30px #00000066; }
 .connect-hint button { padding: 3px 9px; border: 1px solid #43497a; border-radius: 999px; background: transparent; color: #dfe3ff; font-size: 11px; }
 .connect-hint button:hover { background: #262b4a; }
-.inspector { position: absolute; top: 58px; right: 14px; display: flex; flex-direction: column; gap: 12px; width: 248px; max-height: calc(100% - 108px); padding: 14px; overflow-y: auto; border: 1px solid #212127; border-radius: 14px; background: #101013e6; backdrop-filter: blur(18px); box-shadow: 0 16px 36px #00000073; }
+.inspector { position: absolute; top: 58px; right: 14px; display: flex; flex-direction: column; gap: 12px; width: 248px; max-height: calc(100% - 108px); padding: 14px; overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-panel); background: var(--ui-surface-raised); box-shadow: var(--ui-shadow-panel); }
 .inspector-head { display: flex; align-items: center; justify-content: space-between; }
 .inspector-head strong { font-size: 12px; font-weight: 600; color: #dcdce4; }
 .inspector-close { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: #7a7a85; }
@@ -311,8 +311,7 @@ button, input, textarea, select { font: inherit; }
 .inspector-close .icon { width: 14px; height: 14px; }
 .inspector-type { margin: -6px 0 0; font-size: 10px; letter-spacing: .4px; color: #6b6b76; }
 .inspector label { display: grid; gap: 5px; font-size: 11px; color: #9a9aa5; }
-.inspector input, .inspector textarea, .inspector select { width: 100%; box-sizing: border-box; padding: 7px 9px; border: 1px solid #2a2a32; border-radius: 8px; background: #0b0b0e; color: #e6e6ec; font-size: 11px; outline: none; transition: border-color .14s ease; }
-.inspector input:focus, .inspector textarea:focus, .inspector select:focus { border-color: #4b539e; }
+.inspector input, .inspector textarea, .inspector select { width: 100%; box-sizing: border-box; padding: 7px 9px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-field); background: var(--ui-surface-field); color: var(--ui-text); font-size: 11px; transition: border-color .14s ease; }
 .inspector textarea { min-height: 78px; resize: vertical; line-height: 1.6; }
 .inspector .primary { padding: 8px 10px; border: 1px solid #454c9c; border-radius: 9px; background: #23264a; color: #e2e5ff; font-size: 11px; }
 .inspector .primary:hover:not(:disabled) { background: #2c3060; }

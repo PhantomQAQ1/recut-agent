@@ -99,15 +99,17 @@ onBeforeUnmount(() => { alive = false; generation++ })
 </template>
 
 <style scoped>
-.relation-image-picker { position: fixed; z-index: 100; top: 50%; left: 50%; transform: translate(-50%, -50%); width: min(560px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow: auto; box-sizing: border-box; display: grid; gap: 10px; padding: 16px; background: #202633; color: #f1f5f9; border: 1px solid #64748b; box-shadow: 0 0 0 100vmax #0009; border-radius: 10px; }
+.relation-image-picker { position: fixed; z-index: 100; top: 50%; left: 50%; transform: translate(-50%, -50%); width: min(560px, calc(100vw - 32px)); max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); overflow: auto; overscroll-behavior: contain; box-sizing: border-box; display: grid; gap: 10px; padding: 16px; background: var(--ui-surface-raised); color: var(--ui-text); border: 1px solid var(--ui-border); box-shadow: var(--ui-shadow-panel), 0 0 0 100vmax #0009; border-radius: var(--ui-radius-panel); }
 header, .assets-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 p, small { margin: 0; font-size: 12px; opacity: .8; }
 button, .upload { cursor: pointer; }
 button:disabled, .upload.disabled { opacity: .5; cursor: not-allowed; }
-.upload { width: fit-content; border: 1px solid currentColor; border-radius: 6px; padding: 6px 10px; font-size: 12px; }
+header button, .assets-head button, .upload { border: 1px solid var(--ui-border); border-radius: var(--ui-radius-field); padding: 6px 10px; background: var(--ui-surface-field); color: inherit; font-size: 12px; }
+.upload { width: fit-content; }
+.upload:focus-within { outline: 2px solid var(--ui-focus); outline-offset: 2px; }
 .upload input { position: absolute; width: 1px; height: 1px; opacity: 0; }
-.assets { display: grid; grid-template-columns: repeat(auto-fill, minmax(90px, 1fr)); gap: 8px; max-height: 260px; overflow: auto; }
-.assets button { display: grid; gap: 4px; min-width: 0; padding: 4px; border: 1px solid #777; border-radius: 6px; background: transparent; color: inherit; }
+.assets { display: grid; grid-template-columns: repeat(auto-fill, minmax(90px, 1fr)); gap: 8px; max-height: 260px; overflow: auto; padding: 4px; }
+.assets button { display: grid; gap: 4px; min-width: 0; padding: 4px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-field); background: var(--ui-surface-field); color: inherit; }
 .assets img { width: 100%; height: 90px; object-fit: contain; }
 .assets span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .error { color: #ef7777; opacity: 1; }
