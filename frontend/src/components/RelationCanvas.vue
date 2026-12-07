@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { RelationCanvasModel, RelationCharacter, RelationNode, RelationNodeType } from '../lib/relationCanvas'
 
 const props = withDefaults(defineProps<{ modelValue: RelationCanvasModel; characters?: RelationCharacter[] }>(), { characters: () => [] })
@@ -17,15 +17,44 @@ const selected = ref<string | null>(null)
 const connecting = ref<string | null>(null)
 const labels: Record<RelationNodeType, string> = { shot: '分镜', 'first-frame': '首帧', 'last-frame': '尾帧', 'key-frame': '关键帧', reference: '参考图', 'character-views': '人物三视图' }
 const active = computed(() => state.value.nodes.find(n => n.id === selected.value))
-const width = 200, height = 150
+const width = 200, height = 150, labelHeight = 28
 const nodeById = (id: string) => state.value.nodes.find(n => n.id === id)
 const publish = () => emit('update:modelValue', clone(state.value))
 const uid = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+const zoomPercent = computed(() => Math.round(state.value.viewport.zoom * 100))
+
+/** 画布用的线性图标，避免为单个组件引入图标库依赖。 */
+const ICONS: Record<string, string[]> = {
+  text: ['M6 5h12', 'M12 5v14'],
+  image: ['M5 5h14v14H5z', 'M9.4 9.2a1.6 1.6 0 1 0 .1 3.2 1.6 1.6 0 0 0-.1-3.2z', 'M5 16.4 9 12.4l3.4 3.4L15 13.2l4 4'],
+  video: ['M4 6h16v12H4z', 'M10.8 10.2v4.6l3.8-2.3z'],
+  audio: ['M6 10v4', 'M10 7v10', 'M14 9v6', 'M18 11v2'],
+  folder: ['M4 7h5l2 2h9v9a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z'],
+  box: ['M12 4l7 4v8l-7 4-7-4V8z', 'M5 8l7 4 7-4', 'M12 12v8'],
+  upload: ['M12 16V5', 'M8 9l4-4 4 4', 'M5 16v2a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-2'],
+  plus: ['M12 6v12', 'M6 12h12'],
+  link: ['M10.2 14a3.6 3.6 0 0 0 5.1 0l2.4-2.4a3.6 3.6 0 0 0-5.1-5.1l-1.2 1.2', 'M13.8 10a3.6 3.6 0 0 0-5.1 0l-2.4 2.4a3.6 3.6 0 0 0 5.1 5.1l1.2-1.2'],
+  trash: ['M5 7h14', 'M9 7V5h6v2', 'M7 7l1 12h8l1-12'],
+  grid: ['M4 4h7v7H4z', 'M13 4h7v7h-7z', 'M4 13h7v7H4z', 'M13 13h7v7h-7z'],
+  fit: ['M4 9V4h5', 'M20 15v5h-5', 'M15 4h5v5', 'M9 20H4v-5'],
+  reset: ['M4 12a8 8 0 1 0 3.2-6.4', 'M4 5v5h5'],
+  zoomIn: ['M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z', 'M20 20l-4-4', 'M11 8v6', 'M8 11h6'],
+  zoomOut: ['M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z', 'M20 20l-4-4', 'M8 11h6'],
+  close: ['M6 6l12 12', 'M18 6L6 18'],
+  film: ['M4 6h16v13H4z', 'M4 10h16', 'M8 6l1.5-3', 'M14 6l1.5-3'],
+  first: ['M4 5v14', 'M8 7h12v10H8z'],
+  last: ['M8 7h12v10H8z', 'M20 5v14'],
+  sparkle: ['M12 3.5l1.9 5.1 5.1 1.9-5.1 1.9L12 17.5l-1.9-5.1L5 10.5l5.1-1.9z'],
+  user: ['M12 8.4a3.4 3.4 0 1 0 0 6.8 3.4 3.4 0 0 0 0-6.8z', 'M5 20c0-3.6 3.1-5.6 7-5.6s7 2 7 5.6'],
+}
+const NODE_ICON: Record<RelationNodeType, string> = { shot: 'film', 'first-frame': 'first', 'last-frame': 'last', 'key-frame': 'sparkle', reference: 'image', 'character-views': 'user' }
+const addTypes: RelationNodeType[] = ['first-frame', 'last-frame', 'key-frame', 'reference', 'character-views']
+
 let gesture: { kind: 'node' | 'pan'; id?: string; pointer: number; startX: number; startY: number; x: number; y: number; moved: boolean } | null = null
 function add(type: RelationNodeType) {
   const rect = stage.value?.getBoundingClientRect()
   const v = state.value.viewport
-  state.value.nodes.push({ id: uid(), type, x: ((rect?.width ?? 500) / 2 - v.x) / v.zoom - width / 2, y: ((rect?.height ?? 400) / 2 - v.y) / v.zoom - height / 2, title: labels[type], metadata: '' })
+  state.value.nodes.push({ id: uid(), type, x: ((rect?.width ?? 500) / 2 - v.x) / v.zoom - width / 2, y: ((rect?.height ?? 400) / 2 - v.y) / v.zoom - (labelHeight + height) / 2, title: labels[type], metadata: '' })
   publish()
 }
 function begin(event: PointerEvent, kind: 'node' | 'pan', node?: RelationNode) {
@@ -56,75 +85,252 @@ function end(event: PointerEvent) {
       if (node && position) { node.x = position.x; node.y = position.y; state.value = latest; publish() }
       else state.value = latest
     }
-  } else state.value = clone(props.modelValue)
+  } else {
+    state.value = clone(props.modelValue)
+    if (previous.kind === 'pan') { selected.value = null; connecting.value = null }
+  }
 }
 function cancel(event: PointerEvent) { if (gesture && event.pointerId === gesture.pointer) { gesture = null; cleanup(); state.value = clone(props.modelValue) } }
-onBeforeUnmount(cleanup)
+onBeforeUnmount(() => { cleanup(); window.removeEventListener('keydown', onKey) })
+onMounted(() => window.addEventListener('keydown', onKey))
+function onKey(event: KeyboardEvent) { if (event.key === 'Escape' && connecting.value) { connecting.value = null } }
 function connect(id: string) {
   if (!connecting.value) { connecting.value = id; return }
   const source = connecting.value; connecting.value = null
   if (source !== id && !state.value.edges.some(e => e.source === source && e.target === id)) { state.value.edges.push({ id: uid(), source, target: id }); publish() }
 }
+function onNodeClick(node: RelationNode) { if (connecting.value && connecting.value !== node.id) connect(node.id) }
 function removeNode(id: string) { state.value.nodes = state.value.nodes.filter(n => n.id !== id); state.value.edges = state.value.edges.filter(e => e.source !== id && e.target !== id); if (selected.value === id) selected.value = null; if (connecting.value === id) connecting.value = null; publish() }
 function removeEdge(id: string) { state.value.edges = state.value.edges.filter(e => e.id !== id); publish() }
 function zoomAt(factor: number, x: number, y: number) { const v = state.value.viewport; const next = Math.max(.2, Math.min(2, v.zoom * factor)); v.x = x - (x - v.x) * next / v.zoom; v.y = y - (y - v.y) * next / v.zoom; v.zoom = next; emit('viewport-change', { ...v }) }
 function wheel(event: WheelEvent) { const rect = stage.value?.getBoundingClientRect(); if (rect) zoomAt(event.deltaY < 0 ? 1.1 : 1 / 1.1, event.clientX - rect.left, event.clientY - rect.top) }
 function fit() {
   const nodes = state.value.nodes, rect = stage.value?.getBoundingClientRect(); if (!nodes.length || !rect) return
-  const minX = Math.min(...nodes.map(n => n.x)), minY = Math.min(...nodes.map(n => n.y)), maxX = Math.max(...nodes.map(n => n.x + width)), maxY = Math.max(...nodes.map(n => n.y + height))
+  const minX = Math.min(...nodes.map(n => n.x)), minY = Math.min(...nodes.map(n => n.y)), maxX = Math.max(...nodes.map(n => n.x + width)), maxY = Math.max(...nodes.map(n => n.y + labelHeight + height))
   const zoom = Math.max(.2, Math.min(2, (rect.width - 80) / (maxX - minX), (rect.height - 80) / (maxY - minY)))
   state.value.viewport = { x: (rect.width - (maxX - minX) * zoom) / 2 - minX * zoom, y: (rect.height - (maxY - minY) * zoom) / 2 - minY * zoom, zoom }; emit('viewport-change', { ...state.value.viewport })
 }
 function arrange() { state.value.nodes.forEach((node, i) => { node.x = (i % 4) * 250; node.y = Math.floor(i / 4) * 200 }); publish(); fit() }
 function zoomButton(factor: number) { const rect = stage.value?.getBoundingClientRect(); if (rect) zoomAt(factor, rect.width / 2, rect.height / 2) }
 function resetView() { state.value.viewport = { x: 0, y: 0, zoom: 1 }; emit('viewport-change', { ...state.value.viewport }) }
+
+/** 源节点右缘到目标节点左缘的三次贝塞尔曲线。 */
+function anchors(edge: { source: string; target: string }) {
+  const source = nodeById(edge.source), target = nodeById(edge.target)
+  if (!source || !target) return null
+  const x1 = source.x + width, y1 = source.y + labelHeight + height / 2, x2 = target.x, y2 = target.y + labelHeight + height / 2
+  const bend = Math.max(50, Math.abs(x2 - x1) / 2)
+  return { x1, y1, x2, y2, c1x: x1 + bend, c1y: y1, c2x: x2 - bend, c2y: y2 }
+}
+function edgePath(edge: { source: string; target: string }) {
+  const a = anchors(edge); if (!a) return ''
+  return `M${a.x1},${a.y1} C${a.c1x},${a.c1y} ${a.c2x},${a.c2y} ${a.x2},${a.y2}`
+}
+function edgeMid(edge: { source: string; target: string }) {
+  const a = anchors(edge); if (!a) return { x: 0, y: 0 }
+  return { x: (a.x1 + 3 * a.c1x + 3 * a.c2x + a.x2) / 8, y: (a.y1 + 3 * a.c1y + 3 * a.c2y + a.y2) / 8 }
+}
 </script>
 
 <template>
   <section class="relation-canvas" aria-label="关系画布">
-    <div class="toolbar">
-      <template v-for="(label, type) in labels" :key="type"><button v-if="type !== 'shot'" type="button" @click="add(type)">＋{{ label }}</button></template>
-      <button type="button" @click="arrange">自动整理</button><button type="button" @click="fit">适应画面</button><button type="button" aria-label="缩小" @click="zoomButton(1 / 1.2)">−</button><button type="button" aria-label="放大" @click="zoomButton(1.2)">＋</button><button type="button" @click="resetView">重置视图</button>
-      <small>连线仅用于整理关系，不参与生成。</small>
-      <span v-if="connecting">请选择目标节点的连线按钮 <button type="button" @click="connecting = null">取消</button></span>
-    </div>
     <div ref="stage" class="stage" @pointerdown.self="begin($event, 'pan')" @wheel.prevent="wheel">
       <div class="world" :style="{ transform: `translate(${state.viewport.x}px, ${state.viewport.y}px) scale(${state.viewport.zoom})` }">
         <svg class="edges" aria-label="连线">
-          <g v-for="edge in state.edges" :key="edge.id">
-            <template v-if="nodeById(edge.source) && nodeById(edge.target)">
-              <line :x1="nodeById(edge.source)!.x + width" :y1="nodeById(edge.source)!.y + height / 2" :x2="nodeById(edge.target)!.x" :y2="nodeById(edge.target)!.y + height / 2" />
-              <text :x="(nodeById(edge.source)!.x + width + nodeById(edge.target)!.x) / 2" :y="(nodeById(edge.source)!.y + nodeById(edge.target)!.y + height) / 2" class="edge-delete" @pointerdown.stop @click.stop="removeEdge(edge.id)">×</text>
+          <g v-for="edge in state.edges" :key="edge.id" class="edge-group" :class="{ active: selected === edge.source || selected === edge.target }">
+            <template v-if="anchors(edge)">
+              <path class="edge-path" :d="edgePath(edge)" />
+              <text class="edge-delete" :x="edgeMid(edge).x" :y="edgeMid(edge).y" @pointerdown.stop @click.stop="removeEdge(edge.id)">×</text>
             </template>
           </g>
         </svg>
-        <article v-for="node in state.nodes" :key="node.id" class="node" :class="{ selected: selected === node.id }" :style="{ left: `${node.x}px`, top: `${node.y}px` }" @pointerdown.stop="selected = node.id">
-          <header @pointerdown.stop="begin($event, 'node', node)">{{ labels[node.type] }} <span>{{ node.title }}</span></header>
-          <img v-if="node.image && Number.isSafeInteger(node.image.uploadId) && node.image.uploadId > 0" :src="`/api/v1/uploads/${node.image.uploadId}`" :alt="node.title" draggable="false" />
-          <p v-else>{{ node.metadata || '暂无内容' }}</p>
-          <div class="node-actions" @pointerdown.stop><button type="button" @click.stop="connect(node.id)">{{ connecting === node.id ? '起点' : '连线' }}</button><button v-if="node.type !== 'shot'" type="button" @click.stop="removeNode(node.id)">删除</button></div>
+        <article
+          v-for="node in state.nodes" :key="node.id" class="node"
+          :class="[node.type, { selected: selected === node.id, armed: connecting && connecting !== node.id, linking: connecting === node.id }]"
+          :style="{ left: `${node.x}px`, top: `${node.y}px` }"
+          @pointerdown.stop="selected = node.id" @click.stop="onNodeClick(node)"
+        >
+          <header class="node-label" :title="`${labels[node.type]}：${node.title}`" @pointerdown.stop="begin($event, 'node', node)">
+            <span class="node-kind"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path v-for="(d, i) in ICONS[NODE_ICON[node.type]]" :key="i" :d="d" /></svg></span>
+            <span class="node-title">{{ node.title }}</span>
+            <span class="node-type">{{ labels[node.type] }}</span>
+          </header>
+          <div class="node-card">
+            <img v-if="node.image && Number.isSafeInteger(node.image.uploadId) && node.image.uploadId > 0" :src="`/api/v1/uploads/${node.image.uploadId}`" :alt="node.title" draggable="false" />
+            <div v-else class="node-empty">
+              <svg class="icon placeholder" viewBox="0 0 24 24" aria-hidden="true"><path v-for="(d, i) in ICONS[NODE_ICON[node.type]]" :key="i" :d="d" /></svg>
+              <p>{{ node.metadata || '暂无内容' }}</p>
+            </div>
+            <div class="node-actions" @pointerdown.stop>
+              <button type="button" :aria-label="connecting === node.id ? '取消连线' : '连线'" :title="connecting === node.id ? '取消连线' : '连线到其他节点'" @click.stop="connecting === node.id ? connecting = null : connect(node.id)">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path v-for="(d, i) in ICONS.link" :key="i" :d="d" /></svg>
+              </button>
+              <button v-if="node.type !== 'shot'" type="button" aria-label="删除" title="删除节点" @click.stop="removeNode(node.id)">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path v-for="(d, i) in ICONS.trash" :key="i" :d="d" /></svg>
+              </button>
+            </div>
+          </div>
         </article>
       </div>
     </div>
+
+    <div class="canvas-bar">
+      <span class="canvas-mark"></span>
+      <strong>关系画布</strong>
+      <span class="bar-divider"></span>
+      <span class="bar-stat">{{ state.nodes.length }} 节点 · {{ state.edges.length }} 关系</span>
+      <span class="bar-hint">连线仅用于整理关系，不参与生成</span>
+    </div>
+
+    <nav class="rail" aria-label="画布工具">
+      <button v-for="type in addTypes" :key="type" type="button" class="rail-btn" :aria-label="`＋${labels[type]}`" :title="labels[type]" @click="add(type)">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path v-for="(d, i) in ICONS[NODE_ICON[type]]" :key="i" :d="d" /></svg>
+      </button>
+      <span class="rail-divider"></span>
+      <button type="button" class="rail-btn" aria-label="自动整理" title="自动整理" @click="arrange">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path v-for="(d, i) in ICONS.grid" :key="i" :d="d" /></svg>
+      </button>
+      <button type="button" class="rail-btn" aria-label="适应画面" title="适应画面" @click="fit">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path v-for="(d, i) in ICONS.fit" :key="i" :d="d" /></svg>
+      </button>
+      <button type="button" class="rail-btn" aria-label="重置视图" title="重置视图" @click="resetView">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path v-for="(d, i) in ICONS.reset" :key="i" :d="d" /></svg>
+      </button>
+    </nav>
+
+    <div class="zoombar">
+      <button type="button" aria-label="缩小" title="缩小" @click="zoomButton(1 / 1.2)">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path v-for="(d, i) in ICONS.zoomOut" :key="i" :d="d" /></svg>
+      </button>
+      <span class="zoom-value">{{ zoomPercent }}%</span>
+      <button type="button" aria-label="放大" title="放大" @click="zoomButton(1.2)">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path v-for="(d, i) in ICONS.zoomIn" :key="i" :d="d" /></svg>
+      </button>
+    </div>
+
+    <p v-if="connecting" class="connect-hint" role="status">
+      <span>已选择起点，点击目标节点完成连线</span>
+      <button type="button" @click="connecting = null">取消</button>
+    </p>
+
     <aside v-if="active" class="inspector" aria-label="节点信息">
-      <strong>节点信息</strong>
+      <div class="inspector-head">
+        <strong>节点信息</strong>
+        <button type="button" class="inspector-close" aria-label="关闭节点信息" title="关闭" @click="selected = null">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path v-for="(d, i) in ICONS.close" :key="i" :d="d" /></svg>
+        </button>
+      </div>
+      <p class="inspector-type">{{ labels[active.type] }}</p>
       <label>标题 <input v-model="active.title" @input="publish" /></label>
-      <label>元数据 <textarea v-model="active.metadata" @input="publish" /></label>
-      <button v-if="active.type === 'shot'" type="button" :disabled="active.shotId == null" @click="active.shotId != null && emit('edit-shot', active.shotId)">打开分镜</button>
+      <label>元数据 <textarea v-model="active.metadata" rows="4" placeholder="补充说明、参考方向或备注" @input="publish" /></label>
+      <button v-if="active.type === 'shot'" type="button" class="primary" :disabled="active.shotId == null" @click="active.shotId != null && emit('edit-shot', active.shotId)">打开分镜</button>
       <template v-else>
         <label v-if="active.type === 'character-views'">角色 <select v-model="active.characterId" @change="publish"><option :value="null">未选择</option><option v-for="character in characters" :key="character.id" :value="character.id">{{ character.name }}</option></select></label>
-        <button type="button" @click="emit('select-image', active.id)">选择图片…</button>
+        <button type="button" class="primary" @click="emit('select-image', active.id)">选择图片…</button>
       </template>
     </aside>
   </section>
 </template>
 
 <style scoped>
-.relation-canvas { display:grid; grid-template-columns:minmax(0,1fr) 220px; border:1px solid #556; color:#e8eaf1; background:#171b27; min-height:500px; }
-.toolbar { grid-column:1 / -1; display:flex; gap:6px; padding:8px; flex-wrap:wrap; background:#252b3b; }
-button, input, textarea, select { font:inherit; } button { cursor:pointer; } .stage { position:relative; overflow:hidden; min-height:460px; touch-action:none; background-color:#171b27; background-image:radial-gradient(#3b4456 1px,transparent 1px); background-size:20px 20px; cursor:grab; }
-.world { position:absolute; top:0; left:0; transform-origin:0 0; pointer-events:none; } .edges { position:absolute; width:1px; height:1px; overflow:visible; pointer-events:none; } .edges line { stroke:#83a5ef; stroke-width:2; } .edge-delete { fill:#ff9d9d; font-size:22px; cursor:pointer; pointer-events:auto; }
-.node { box-sizing:border-box; position:absolute; width:200px; height:150px; border:1px solid #66738b; border-radius:8px; background:#293143; overflow:hidden; pointer-events:auto; cursor:grab; touch-action:none; } .node.selected { border-color:#a8c0ff; box-shadow:0 0 0 2px #668cef; } .node header { padding:6px; background:#37445c; font-size:12px; } .node header span { font-weight:bold; } .node img { display:block; width:100%; height:85px; object-fit:contain; } .node p { margin:8px; height:70px; overflow:hidden; font-size:12px; } .node-actions { position:absolute; right:4px; bottom:4px; display:flex; gap:4px; }
-.inspector { padding:12px; display:flex; flex-direction:column; gap:10px; background:#222a39; } .inspector label { display:grid; gap:4px; font-size:12px; } .inspector input, .inspector textarea, .inspector select { width:100%; box-sizing:border-box; } .inspector textarea { min-height:80px; resize:vertical; }
-@media (max-width: 700px) { .relation-canvas { grid-template-columns:minmax(0,1fr); } .toolbar { grid-column:1; } .stage { min-height:340px; } .inspector { grid-column:1; } }
+.relation-canvas {
+  --ink-0: #08080a;
+  --ink-1: #121215;
+  --ink-2: #17171b;
+  --line: #26262c;
+  --line-strong: #3a3a44;
+  --text: #e9e9ef;
+  --muted: #8b8b96;
+  --accent: #7d8cff;
+  position: relative;
+  height: clamp(540px, calc(100vh - 300px), 1080px);
+  min-height: 540px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  color: var(--text);
+  background: radial-gradient(1200px 520px at 50% -10%, #15151a 0%, #0b0b0e 58%, var(--ink-0) 100%);
+  isolation: isolate;
+}
+button, input, textarea, select { font: inherit; }
+.icon { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.stage { position: absolute; inset: 0; overflow: hidden; touch-action: none; cursor: grab; }
+.stage:active { cursor: grabbing; }
+.world { position: absolute; top: 0; left: 0; transform-origin: 0 0; pointer-events: none; }
+.edges { position: absolute; width: 1px; height: 1px; overflow: visible; pointer-events: none; }
+.edge-path { fill: none; stroke: #3c3c46; stroke-width: 1.6; pointer-events: stroke; transition: stroke .16s ease; }
+.edge-group:hover .edge-path, .edge-group.active .edge-path { stroke: var(--accent); }
+.edge-delete { fill: #a0a0ab; font-size: 14px; text-anchor: middle; dominant-baseline: middle; cursor: pointer; opacity: 0; pointer-events: auto; transition: opacity .16s ease, fill .16s ease; }
+.edge-group:hover .edge-delete { opacity: 1; fill: #ffb4b4; }
+.node { position: absolute; width: 200px; pointer-events: auto; }
+.node-label { display: flex; align-items: center; gap: 6px; height: 24px; margin-bottom: 4px; padding: 0 2px; font-size: 11px; color: var(--muted); cursor: grab; user-select: none; touch-action: none; }
+.node-label:active { cursor: grabbing; }
+.node-kind { display: grid; place-items: center; width: 15px; height: 15px; color: #74747f; }
+.node-kind .icon { width: 13px; height: 13px; stroke-width: 1.7; }
+.node-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #b6b6c0; }
+.node-type { margin-left: auto; font-size: 9px; letter-spacing: .4px; color: #5f5f69; }
+.node-card { position: relative; height: 150px; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; background: linear-gradient(180deg, var(--ink-2) 0%, #131317 100%); box-shadow: 0 10px 26px #00000059; transition: border-color .16s ease, box-shadow .16s ease, transform .16s ease; }
+.node:hover .node-card { border-color: #37373f; }
+.node.selected .node-card { border-color: #5b64c4; box-shadow: 0 0 0 1px #5b64c4, 0 14px 34px #0000006b; }
+.node.armed .node-card { border-color: #40405a; }
+.node.armed:hover .node-card { border-color: var(--accent); }
+.node.linking .node-card { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent), 0 0 22px #7d8cff40; }
+.node-card img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.node-empty { display: grid; place-content: center; justify-items: center; gap: 7px; height: 100%; padding: 0 16px; text-align: center; }
+.node-empty .placeholder { width: 22px; height: 22px; color: #3f3f49; stroke-width: 1.4; }
+.node-empty p { margin: 0; font-size: 11px; line-height: 1.5; color: #6e6e79; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.node-actions { position: absolute; top: 6px; right: 6px; display: flex; gap: 4px; opacity: 0; transition: opacity .16s ease; }
+.node:hover .node-actions, .node.selected .node-actions, .node:focus-within .node-actions { opacity: 1; }
+.node-actions button { display: grid; place-items: center; width: 26px; height: 26px; padding: 0; border: 1px solid #30303a; border-radius: 8px; background: #17171bee; color: #c2c2cc; backdrop-filter: blur(6px); }
+.node-actions button:hover { border-color: #4c4c85; color: #dfe2ff; }
+.node-actions .icon { width: 14px; height: 14px; }
+.canvas-bar { position: absolute; top: 14px; left: 74px; display: flex; align-items: center; gap: 9px; height: 32px; padding: 0 12px; border: 1px solid #212127; border-radius: 10px; background: #0d0d10cc; color: var(--muted); font-size: 11px; backdrop-filter: blur(14px); pointer-events: none; }
+.canvas-bar strong { color: #d6d6de; font-size: 11px; font-weight: 600; letter-spacing: .2px; }
+.canvas-mark { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px #7d8cffaa; }
+.bar-divider { width: 1px; height: 11px; background: #2b2b33; }
+.bar-stat { color: #8f8f9b; }
+.bar-hint { color: #5c5c66; }
+.rail { position: absolute; top: 58px; left: 14px; display: flex; flex-direction: column; gap: 4px; padding: 6px; border: 1px solid #212127; border-radius: 14px; background: #101013d9; backdrop-filter: blur(16px); box-shadow: 0 12px 30px #00000059; }
+.rail-btn { display: grid; place-items: center; width: 36px; height: 36px; padding: 0; border: 1px solid transparent; border-radius: 10px; background: transparent; color: #a5a5b0; transition: background .14s ease, color .14s ease, border-color .14s ease; }
+.rail-btn:hover { background: #1d1d23; border-color: #2b2b33; color: #ffffff; }
+.rail-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.rail-divider { height: 1px; margin: 4px 2px; background: #26262d; }
+.zoombar { position: absolute; left: 14px; bottom: 14px; display: flex; align-items: center; gap: 2px; height: 36px; padding: 0 5px; border: 1px solid #212127; border-radius: 12px; background: #101013d9; backdrop-filter: blur(16px); }
+.zoombar button { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 8px; background: transparent; color: #a5a5b0; }
+.zoombar button:hover { background: #1d1d23; color: #ffffff; }
+.zoombar .icon { width: 15px; height: 15px; }
+.zoom-value { min-width: 42px; text-align: center; font-size: 11px; font-variant-numeric: tabular-nums; color: #b9b9c4; }
+.connect-hint { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; margin: 0; padding: 7px 10px 7px 14px; border: 1px solid #3a3f68; border-radius: 999px; background: #171a2ee6; color: #ccd2ff; font-size: 11px; box-shadow: 0 12px 30px #00000066; }
+.connect-hint button { padding: 3px 9px; border: 1px solid #43497a; border-radius: 999px; background: transparent; color: #dfe3ff; font-size: 11px; }
+.connect-hint button:hover { background: #262b4a; }
+.inspector { position: absolute; top: 58px; right: 14px; display: flex; flex-direction: column; gap: 12px; width: 248px; max-height: calc(100% - 108px); padding: 14px; overflow-y: auto; border: 1px solid #212127; border-radius: 14px; background: #101013e6; backdrop-filter: blur(18px); box-shadow: 0 16px 36px #00000073; }
+.inspector-head { display: flex; align-items: center; justify-content: space-between; }
+.inspector-head strong { font-size: 12px; font-weight: 600; color: #dcdce4; }
+.inspector-close { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: #7a7a85; }
+.inspector-close:hover { background: #1d1d23; color: #ffffff; }
+.inspector-close .icon { width: 14px; height: 14px; }
+.inspector-type { margin: -6px 0 0; font-size: 10px; letter-spacing: .4px; color: #6b6b76; }
+.inspector label { display: grid; gap: 5px; font-size: 11px; color: #9a9aa5; }
+.inspector input, .inspector textarea, .inspector select { width: 100%; box-sizing: border-box; padding: 7px 9px; border: 1px solid #2a2a32; border-radius: 8px; background: #0b0b0e; color: #e6e6ec; font-size: 11px; outline: none; transition: border-color .14s ease; }
+.inspector input:focus, .inspector textarea:focus, .inspector select:focus { border-color: #4b539e; }
+.inspector textarea { min-height: 78px; resize: vertical; line-height: 1.6; }
+.inspector .primary { padding: 8px 10px; border: 1px solid #454c9c; border-radius: 9px; background: #23264a; color: #e2e5ff; font-size: 11px; }
+.inspector .primary:hover:not(:disabled) { background: #2c3060; }
+.inspector .primary:disabled { opacity: .5; cursor: not-allowed; }
+@media (max-width: 1023px) {
+  .canvas-bar { left: 14px; right: 14px; top: 62px; }
+  .bar-hint { display: none; }
+  .rail { top: 106px; }
+  .inspector { top: 106px; }
+}
+@media (max-width: 767px) {
+  .relation-canvas { height: clamp(460px, 72vh, 760px); min-height: 460px; border-radius: 12px; }
+  .canvas-bar { top: 10px; left: 10px; right: auto; max-width: calc(100% - 20px); }
+  .canvas-bar .bar-stat { display: none; }
+  .rail { top: auto; bottom: 58px; left: 10px; right: 10px; flex-direction: row; justify-content: space-between; overflow-x: auto; }
+  .rail-divider { width: 1px; height: auto; margin: 4px; }
+  .zoombar { left: 10px; bottom: 10px; }
+  .inspector { top: auto; right: 10px; left: 10px; bottom: 58px; width: auto; max-height: 46%; }
+  .connect-hint { top: 54px; }
+}
 </style>

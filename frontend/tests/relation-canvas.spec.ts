@@ -32,14 +32,14 @@ test('新增节点、连线、删除连线及删除节点清理关联边', async
   await expect(nodes).toHaveCount(2)
   await nodes.nth(0).getByRole('button', { name: '连线' }).click()
   await nodes.nth(1).getByRole('button', { name: '连线' }).click()
-  await expect(canvas.locator('.edges line')).toHaveCount(1)
+  await expect(canvas.locator('.edges path')).toHaveCount(1)
   await canvas.locator('.edge-delete').click({ force: true })
-  await expect(canvas.locator('.edges line')).toHaveCount(0)
+  await expect(canvas.locator('.edges path')).toHaveCount(0)
   await nodes.nth(0).getByRole('button', { name: '连线' }).click()
   await nodes.nth(1).getByRole('button', { name: '连线' }).click()
   await nodes.nth(1).getByRole('button', { name: '删除' }).click()
   await expect(nodes).toHaveCount(1)
-  await expect(canvas.locator('.edges line')).toHaveCount(0)
+  await expect(canvas.locator('.edges path')).toHaveCount(0)
 })
 
 test('选择图片事件传递节点 ID，宿主更新后切换画布仍保留图片', async ({ page }) => {
