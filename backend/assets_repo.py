@@ -156,88 +156,117 @@ def _character_from_row(row: sqlite3.Row, tags: Sequence[Tag]) -> Character:
 # --------------------------------------------------------------------------- #
 
 
-def ensure_seeded(user_id: int) -> bool:
-    """为用户播种初始预设，返回是否真的写入。
+STARTER_PACK_KEY = "competition-starter"
+STARTER_PACK_VERSION = 1
 
-    `users.assets_seeded_at` 是"只播一次"的标记：用户把预设删光之后，
-    再打开页面也不会被重新塞回来（否则删不掉，非常烦人）。
+
+def _import_starter_pack(
+    conn: sqlite3.Connection, user_id: int, now: str, *, legacy_seeded: bool
+) -> None:
+    """Insert missing pack entries without modifying existing assets or links."""
+    tag_ids: dict[str, int] = {}
+    tag_presets = presets.DEMO_TAGS if legacy_seeded else presets.PRESET_TAGS
+    character_presets = presets.DEMO_CHARACTERS if legacy_seeded else presets.PRESET_CHARACTERS
+    for preset in tag_presets:
+        key = normalize_key(preset.name)
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO tags (user_id, name, name_key, category, tone,
+                              prompt_token, lock_level, anchor_enabled,
+                              created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            """,
+            (
+                user_id,
+                preset.name,
+                key,
+                preset.category,
+                preset.tone,
+                preset.prompt_token,
+                preset.lock,
+                now,
+                now,
+            ),
+        )
+        existing = conn.execute(
+            "SELECT id, name, category, tone, prompt_token, lock_level, anchor_enabled "
+            "FROM tags WHERE user_id = ? AND name_key = ?",
+            (user_id, key),
+        ).fetchone()
+        if existing and (
+            existing["name"] == preset.name
+            and existing["category"] == preset.category
+            and existing["tone"] == preset.tone
+            and (existing["prompt_token"] or "") == preset.prompt_token
+            and existing["lock_level"] == preset.lock
+            and bool(existing["anchor_enabled"])
+        ):
+            tag_ids[key] = int(existing["id"])
+
+    for preset in character_presets:
+        key = normalize_key(preset.name)
+        cursor = conn.execute(
+            """
+            INSERT INTO characters
+                (user_id, name, name_key, role_label, description, consistency,
+                 prompt_anchor, tone, version, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, NULL, ?, ?, 1, ?, ?)
+            ON CONFLICT(user_id, name_key) DO NOTHING
+            """,
+            (
+                user_id,
+                preset.name,
+                key,
+                preset.role_label,
+                preset.description,
+                preset.prompt_anchor,
+                preset.tone,
+                now,
+                now,
+            ),
+        )
+        if not cursor.rowcount:
+            continue  # Keep existing characters and their tag links untouched.
+        character_id = cursor.lastrowid
+        for tag_name in preset.tags:
+            tag_id = tag_ids.get(normalize_key(tag_name))
+            if tag_id:
+                conn.execute(
+                    "INSERT OR IGNORE INTO character_tags (character_id, tag_id, created_at) VALUES (?, ?, ?)",
+                    (character_id, tag_id, now),
+                )
+
+
+def ensure_seeded(user_id: int) -> bool:
+    """Apply the starter pack once per user without overwriting edits.
+
+    Accounts with a legacy seed marker receive only the new demo entries.
+    Once recorded, later reads do not recreate entries they delete.
     """
     with db.transaction() as conn:
         row = conn.execute(
             "SELECT assets_seeded_at FROM users WHERE id = ?", (user_id,)
         ).fetchone()
-        if row is None or row["assets_seeded_at"]:
+        if row is None:
+            return False
+
+        applied = conn.execute(
+            "SELECT version FROM user_asset_packs WHERE user_id = ? AND pack_key = ?",
+            (user_id, STARTER_PACK_KEY),
+        ).fetchone()
+        if applied and int(applied["version"]) >= STARTER_PACK_VERSION:
             return False
 
         now = db.now_iso()
-        has_characters = conn.execute(
-            "SELECT COUNT(*) AS total FROM characters WHERE user_id = ?", (user_id,)
-        ).fetchone()["total"]
-
-        if not has_characters:
-            tag_ids: dict[str, int] = {}
-            for preset in presets.PRESET_TAGS:
-                key = normalize_key(preset.name)
-                cursor = conn.execute(
-                    """
-                    INSERT OR IGNORE INTO tags (user_id, name, name_key, category, tone,
-                                      prompt_token, lock_level, anchor_enabled,
-                                      created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-                    """,
-                    (
-                        user_id,
-                        preset.name,
-                        key,
-                        preset.category,
-                        preset.tone,
-                        preset.prompt_token,
-                        preset.lock,
-                        now,
-                        now,
-                    ),
-                )
-                if cursor.rowcount:
-                    tag_ids[key] = int(cursor.lastrowid or 0)
-                else:
-                    existing = conn.execute(
-                        "SELECT id FROM tags WHERE user_id = ? AND name_key = ?",
-                        (user_id, key),
-                    ).fetchone()
-                    if existing:
-                        tag_ids[key] = int(existing["id"])
-
-            for preset in presets.PRESET_CHARACTERS:
-                cursor = conn.execute(
-                    """
-                    INSERT INTO characters
-                        (user_id, name, name_key, role_label, description, consistency,
-                         prompt_anchor, tone, version, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, NULL, ?, ?, 1, ?, ?)
-                    """,
-                    (
-                        user_id,
-                        preset.name,
-                        normalize_key(preset.name),
-                        preset.role_label,
-                        preset.description,
-                        preset.prompt_anchor,
-                        preset.tone,
-                        now,
-                        now,
-                    ),
-                )
-                character_id = int(cursor.lastrowid or 0)
-                for tag_name in preset.tags:
-                    tag_id = tag_ids.get(normalize_key(tag_name))
-                    if tag_id:
-                        conn.execute(
-                            "INSERT OR IGNORE INTO character_tags (character_id, tag_id, created_at) VALUES (?, ?, ?)",
-                            (character_id, tag_id, now),
-                        )
-
+        _import_starter_pack(conn, user_id, now, legacy_seeded=bool(row["assets_seeded_at"]))
         conn.execute(
-            "UPDATE users SET assets_seeded_at = ? WHERE id = ?", (now, user_id)
+            "INSERT INTO user_asset_packs (user_id, pack_key, version, applied_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(user_id, pack_key) DO UPDATE SET version = excluded.version, applied_at = excluded.applied_at",
+            (user_id, STARTER_PACK_KEY, STARTER_PACK_VERSION, now),
+        )
+        conn.execute(
+            "UPDATE users SET assets_seeded_at = COALESCE(assets_seeded_at, ?) WHERE id = ?",
+            (now, user_id),
         )
         return True
 
@@ -879,6 +908,10 @@ def replace_character_tags(
 def reset_seed_flag(user_id: int) -> None:
     """把标记位清空，下次访问重新播种（供重置脚本使用）。"""
     with db.transaction() as conn:
+        conn.execute(
+            "DELETE FROM user_asset_packs WHERE user_id = ? AND pack_key = ?",
+            (user_id, STARTER_PACK_KEY),
+        )
         conn.execute(
             "UPDATE users SET assets_seeded_at = NULL WHERE id = ?", (user_id,)
         )

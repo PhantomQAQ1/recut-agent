@@ -130,6 +130,15 @@ CREATE TABLE IF NOT EXISTS character_tags (
     PRIMARY KEY (character_id, tag_id)
 );
 
+-- Records the starter packs already imported into each user's private asset library.
+CREATE TABLE IF NOT EXISTS user_asset_packs (
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    pack_key   TEXT    NOT NULL,
+    version    INTEGER NOT NULL,
+    applied_at TEXT    NOT NULL,
+    PRIMARY KEY (user_id, pack_key)
+);
+
 -- 反查"哪些角色用了这个标签"，删除标签与引用提示都依赖它。
 CREATE INDEX IF NOT EXISTS idx_character_tags_tag ON character_tags(tag_id);
 

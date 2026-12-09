@@ -59,9 +59,12 @@ def tags_by_name(client: TestClient) -> dict[str, dict]:
 
 def test_seed_creates_preset_character_and_tags(alice):
     characters = alice.get("/api/v1/characters").json()
-    assert [item["name"] for item in characters] == ["天命人"]
+    by_name = {item["name"]: item for item in characters}
+    assert len(characters) == 8
+    assert set(by_name) == {preset.name for preset in repo.presets.PRESET_CHARACTERS}
+    assert all(item["tags"] for item in characters)
 
-    character = characters[0]
+    character = by_name["天命人"]
     assert character["role_label"] == "齐天大圣 · 核心角色"
     assert character["prompt_anchor"] == "golden circlet, monkey warrior, brown fur"
     assert character["consistency"] is None  # 等真实比对算法接入
@@ -70,9 +73,34 @@ def test_seed_creates_preset_character_and_tags(alice):
     )
 
     tags = tags_by_name(alice)
-    assert len(tags) == 14
+    assert len(tags) == 35
     assert tags[APPEARANCE_TAG]["category"] == "appearance"
     assert tags[APPEARANCE_TAG]["usage_count"] == 1
+
+
+def test_legacy_account_receives_demo_without_restoring_old_presets():
+    client = signed_in("legacy-demo@example.com")
+    try:
+        user_id = _user_id(client)
+        existing = repo.create_character(user_id, name="月影剑客", description="自定义描述")
+        with repo.db.transaction() as conn:
+            conn.execute(
+                "UPDATE users SET assets_seeded_at = ? WHERE id = ?",
+                (repo.db.now_iso(), user_id),
+            )
+
+        characters = {item["name"]: item for item in client.get("/api/v1/characters").json()}
+        assert set(characters) == {preset.name for preset in repo.presets.DEMO_CHARACTERS}
+        assert characters["月影剑客"]["id"] == existing.id
+        assert characters["月影剑客"]["description"] == "自定义描述"
+        assert characters["月影剑客"]["tags"] == []
+        assert set(tags_by_name(client)) == {preset.name for preset in repo.presets.DEMO_TAGS}
+
+        removed = characters["星际勘探员"]
+        assert client.delete(f"/api/v1/characters/{removed['id']}").status_code == 204
+        assert len(client.get("/api/v1/characters").json()) == len(characters) - 1
+    finally:
+        client.__exit__(None, None, None)
 
 
 def test_seed_does_not_resurrect_after_delete(alice):
@@ -174,7 +202,7 @@ def test_other_users_character_is_invisible(alice, bob):
 
 
 def test_delete_referenced_tag_is_rejected_with_usage(bob):
-    character = bob.get("/api/v1/characters").json()[0]
+    character = next(item for item in bob.get("/api/v1/characters").json() if item["name"] == "天命人")
     tag = next(item for item in character["tags"] if item["name"] == APPEARANCE_TAG)
 
     response = bob.delete(f"/api/v1/tags/{tag['id']}")
@@ -189,7 +217,7 @@ def test_delete_tag_with_force_keeps_character(bob):
     tag = tags_by_name(bob)[APPEARANCE_TAG]
     assert bob.delete(f"/api/v1/tags/{tag['id']}?force=true").status_code == 204
 
-    character = bob.get("/api/v1/characters").json()[0]
+    character = next(item for item in bob.get("/api/v1/characters").json() if item["name"] == "天命人")
     assert character["name"] == "天命人"
     assert APPEARANCE_TAG not in [item["name"] for item in character["tags"]]
 
@@ -201,7 +229,7 @@ def test_delete_tag_with_reassign_moves_links(bob):
     ).json()
     assert bob.delete(f"/api/v1/tags/{source['id']}?reassign_to={target['id']}").status_code == 204
 
-    character = bob.get("/api/v1/characters").json()[0]
+    character = next(item for item in bob.get("/api/v1/characters").json() if item["name"] == "天命人")
     names = [item["name"] for item in character["tags"]]
     assert "深棕毛发" in names
     assert "棕色毛发" not in names
@@ -221,7 +249,7 @@ def test_reassign_across_categories_is_rejected(bob):
 
 
 def test_stale_version_is_rejected(bob):
-    character = bob.get("/api/v1/characters").json()[0]
+    character = next(item for item in bob.get("/api/v1/characters").json() if item["name"] == "天命人")
     version = character["version"]
 
     first = bob.patch(
@@ -240,7 +268,7 @@ def test_stale_version_is_rejected(bob):
 
 
 def test_incremental_tag_updates_merge(bob):
-    character = bob.get("/api/v1/characters").json()[0]
+    character = next(item for item in bob.get("/api/v1/characters").json() if item["name"] == "天命人")
     drama = bob.post("/api/v1/tags", json={"name": "戏台", "category": "character"}).json()
     lamp = bob.post("/api/v1/tags", json={"name": "灯笼光", "category": "lighting"}).json()
 
@@ -257,7 +285,7 @@ def test_incremental_tag_updates_merge(bob):
 
 
 def test_replace_tags_requires_matching_version(bob):
-    character = bob.get("/api/v1/characters").json()[0]
+    character = next(item for item in bob.get("/api/v1/characters").json() if item["name"] == "天命人")
     keeper = bob.post("/api/v1/tags", json={"name": "只留这个", "category": "emotion"}).json()
     stale = bob.put(
         f"/api/v1/characters/{character['id']}/tags",
@@ -328,7 +356,7 @@ def test_preset_tags_expose_token_and_lock_level(carol):
 
 
 def test_character_payload_includes_compiled_anchor(carol):
-    character = carol.get("/api/v1/characters").json()[0]
+    character = next(item for item in carol.get("/api/v1/characters").json() if item["name"] == "天命人")
     anchor = character["anchor"]
     assert anchor["name"] == "天命人"
     # 三个外观标签 + prompt_anchor 字段，去重后合并进 immutable
@@ -339,7 +367,7 @@ def test_character_payload_includes_compiled_anchor(carol):
 
 
 def test_anchor_endpoint_matches_embedded_anchor(carol):
-    character = carol.get("/api/v1/characters").json()[0]
+    character = next(item for item in carol.get("/api/v1/characters").json() if item["name"] == "天命人")
     standalone = carol.get(f"/api/v1/characters/{character['id']}/anchor").json()
     assert standalone["immutable"] == character["anchor"]["immutable"]
 
@@ -385,7 +413,7 @@ def test_tokenless_tag_does_not_enter_anchor(carol):
     tag = carol.post(
         "/api/v1/tags", json={"name": "仅用于筛选", "category": "appearance"}
     ).json()
-    character = carol.get("/api/v1/characters").json()[0]
+    character = next(item for item in carol.get("/api/v1/characters").json() if item["name"] == "天命人")
     updated = carol.patch(
         f"/api/v1/characters/{character['id']}/tags", json={"add": [tag["id"]]}
     ).json()
