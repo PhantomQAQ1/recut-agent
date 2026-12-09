@@ -103,6 +103,42 @@ def test_legacy_account_receives_demo_without_restoring_old_presets():
         client.__exit__(None, None, None)
 
 
+def test_starter_images_are_readable_private_and_removable(alice, bob):
+    characters = alice.get('/api/v1/characters').json()
+    urls = set()
+    for character in characters:
+        endpoint = f"/api/v1/characters/{character['id']}/references"
+        reference, = alice.get(endpoint).json()
+        image = alice.get(reference['url'])
+        assert image.status_code == 200 and image.headers['content-type'] == 'image/webp'
+        assert image.content == (repo._STARTER_IMAGES / repo._STARTER_IMAGE_FILES[character['name']]).read_bytes()
+        assert bob.get(reference['url']).status_code == 404
+        urls.add(reference['url'])
+    assert len(urls) == 8
+    assert alice.delete(f"{endpoint}/{reference['upload_id']}").status_code == 200
+    alice.get('/api/v1/characters').raise_for_status()
+    assert alice.get(endpoint).json() == []
+
+
+def test_v1_pack_adds_images_only_to_untouched_surviving_characters():
+    client = signed_in('image-upgrade@example.com')
+    try:
+        uid = _user_id(client)
+        with repo.db.transaction() as conn:
+            now = repo.db.now_iso()
+            ids = repo._import_starter_pack(conn, uid, now, legacy_seeded=False)
+            conn.execute('INSERT INTO user_asset_packs VALUES (?, ?, 1, ?)', (uid, repo.STARTER_PACK_KEY, now))
+            conn.execute('DELETE FROM characters WHERE id = ?', (ids['森林药师'],))
+            conn.execute('UPDATE characters SET version = 2 WHERE id = ?', (ids['天命人'],))
+        remaining = client.get('/api/v1/characters').json()
+        assert len(remaining) == 7
+        for character in remaining:
+            refs = client.get(f"/api/v1/characters/{character['id']}/references").json()
+            assert len(refs) == (0 if character['name'] == '天命人' else 1)
+    finally:
+        client.__exit__(None, None, None)
+
+
 def test_seed_does_not_resurrect_after_delete(alice):
     """删光之后刷新不应该把预设塞回来。"""
     for character in alice.get("/api/v1/characters").json():

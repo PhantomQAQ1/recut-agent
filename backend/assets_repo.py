@@ -8,15 +8,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
 import unicodedata
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 import db
 import presets
+import uploads
 from errors import ConflictError, TagInUseError, ValidationRejected, VersionConflictError
 
 
@@ -157,13 +160,25 @@ def _character_from_row(row: sqlite3.Row, tags: Sequence[Tag]) -> Character:
 
 
 STARTER_PACK_KEY = "competition-starter"
-STARTER_PACK_VERSION = 1
+STARTER_PACK_VERSION = 2
+_STARTER_IMAGES = Path(__file__).with_name("starter_images")
+_STARTER_IMAGE_FILES = {
+    "天命人": "destined-one.webp",
+    "月影剑客": "moon-swordswoman.webp",
+    "赤砂守卫": "desert-guardian.webp",
+    "雾都侦探": "city-detective.webp",
+    "街头舞者": "street-dancer.webp",
+    "星际勘探员": "space-explorer.webp",
+    "仿生向导": "android-guide.webp",
+    "森林药师": "forest-herbalist.webp",
+}
 
 
 def _import_starter_pack(
     conn: sqlite3.Connection, user_id: int, now: str, *, legacy_seeded: bool
-) -> None:
-    """Insert missing pack entries without modifying existing assets or links."""
+) -> dict[str, int]:
+    """Insert missing pack entries and return the IDs of newly created characters."""
+    new_characters: dict[str, int] = {}
     tag_ids: dict[str, int] = {}
     tag_presets = presets.DEMO_TAGS if legacy_seeded else presets.PRESET_TAGS
     character_presets = presets.DEMO_CHARACTERS if legacy_seeded else presets.PRESET_CHARACTERS
@@ -227,7 +242,8 @@ def _import_starter_pack(
         )
         if not cursor.rowcount:
             continue  # Keep existing characters and their tag links untouched.
-        character_id = cursor.lastrowid
+        character_id = int(cursor.lastrowid)
+        new_characters[preset.name] = character_id
         for tag_name in preset.tags:
             tag_id = tag_ids.get(normalize_key(tag_name))
             if tag_id:
@@ -235,6 +251,49 @@ def _import_starter_pack(
                     "INSERT OR IGNORE INTO character_tags (character_id, tag_id, created_at) VALUES (?, ?, ?)",
                     (character_id, tag_id, now),
                 )
+    return new_characters
+
+
+def _add_starter_images(
+    conn: sqlite3.Connection, user_id: int, now: str, new_characters: dict[str, int]
+) -> None:
+    for preset in presets.PRESET_CHARACTERS:
+        character_id = new_characters.get(preset.name)
+        existing_character = character_id is None
+        if existing_character:
+            # V1 had no per-character provenance. Only backfill untouched preset
+            # matches so custom characters and existing reference sets stay intact.
+            row = conn.execute(
+                """
+                SELECT c.id FROM characters c
+                WHERE c.user_id = ? AND c.name_key = ? AND c.name = ?
+                  AND c.role_label = ? AND c.description = ? AND c.prompt_anchor = ?
+                  AND c.tone = ? AND c.version = 1
+                  AND NOT EXISTS (
+                      SELECT 1 FROM character_references r WHERE r.character_id = c.id
+                  )
+                """,
+                (user_id, normalize_key(preset.name), preset.name, preset.role_label,
+                 preset.description, preset.prompt_anchor, preset.tone),
+            ).fetchone()
+            if row is None:
+                continue
+            character_id = int(row['id'])
+
+        data = (_STARTER_IMAGES / _STARTER_IMAGE_FILES[preset.name]).read_bytes()
+        mime = "image/webp"
+        width, height = uploads.validate_image(data, mime)
+        digest = hashlib.sha256(data).hexdigest()
+        upload = uploads.save_validated_image(conn, data, mime, user_id, digest, width, height)
+        conn.execute(
+            "INSERT INTO character_references (character_id, upload_id, created_at) VALUES (?, ?, ?)",
+            (character_id, upload["id"], now),
+        )
+        if existing_character:
+            conn.execute(
+                "UPDATE characters SET version = version + 1, updated_at = ? WHERE id = ? AND user_id = ?",
+                (now, character_id, user_id),
+            )
 
 
 def ensure_seeded(user_id: int) -> bool:
@@ -258,7 +317,12 @@ def ensure_seeded(user_id: int) -> bool:
             return False
 
         now = db.now_iso()
-        _import_starter_pack(conn, user_id, now, legacy_seeded=bool(row["assets_seeded_at"]))
+        new_characters = {}
+        if applied is None:
+            new_characters = _import_starter_pack(
+                conn, user_id, now, legacy_seeded=bool(row["assets_seeded_at"])
+            )
+        _add_starter_images(conn, user_id, now, new_characters)
         conn.execute(
             "INSERT INTO user_asset_packs (user_id, pack_key, version, applied_at) VALUES (?, ?, ?, ?) "
             "ON CONFLICT(user_id, pack_key) DO UPDATE SET version = excluded.version, applied_at = excluded.applied_at",

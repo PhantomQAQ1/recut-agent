@@ -165,28 +165,34 @@ def _save_upload(data: bytes, mime: str, user_id: int) -> dict[str, Any]:
 
     digest = hashlib.sha256(data).hexdigest()
     with db.transaction() as conn:
-        existing = conn.execute(
-            "SELECT * FROM uploads WHERE user_id = ? AND sha256 = ?", (user_id, digest)
-        ).fetchone()
-        if existing is not None and (existing["mime"] != mime or existing["bytes"] != len(data)):
-            raise HTTPException(status_code=422, detail="图片存储元数据冲突")
         try:
-            publish_image(data, mime)
-        except ValueError:
-            raise HTTPException(status_code=422, detail="图片存储文件冲突")
-        if existing is not None:
-            return _row(existing)
-        cursor = conn.execute(
-            """
-            INSERT INTO uploads (user_id, sha256, mime, bytes, width, height, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (user_id, digest, mime, len(data), width, height, db.now_iso()),
-        )
-        row = conn.execute(
-            "SELECT * FROM uploads WHERE id = ?", (cursor.lastrowid,)
-        ).fetchone()
+            row = save_validated_image(conn, data, mime, user_id, digest, width, height)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
     return _row(row)
+
+
+def save_validated_image(conn, data: bytes, mime: str, user_id: int, digest: str, width: int, height: int):
+    """Publish bytes and reuse or insert the owner's upload, inside a write transaction."""
+    existing = conn.execute(
+        "SELECT * FROM uploads WHERE user_id = ? AND sha256 = ?", (user_id, digest)
+    ).fetchone()
+    if existing is not None and (existing["mime"] != mime or existing["bytes"] != len(data)):
+        raise ValueError("图片存储元数据冲突")
+    try:
+        publish_image(data, mime)
+    except ValueError as error:
+        raise ValueError("图片存储文件冲突") from error
+    if existing is not None:
+        return existing
+    cursor = conn.execute(
+        """
+        INSERT INTO uploads (user_id, sha256, mime, bytes, width, height, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (user_id, digest, mime, len(data), width, height, db.now_iso()),
+    )
+    return conn.execute("SELECT * FROM uploads WHERE id = ?", (cursor.lastrowid,)).fetchone()
 
 
 @router.get("/{upload_id}")
