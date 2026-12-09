@@ -179,7 +179,7 @@ def database_path() -> str:
 
 @contextmanager
 def connect() -> Iterator[sqlite3.Connection]:
-    conn = sqlite3.connect(database_path(), timeout=10.0)
+    conn = sqlite3.connect(database_path(), timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     try:
@@ -199,7 +199,7 @@ def transaction() -> Iterator[sqlite3.Connection]:
     多语句改写（例如"迁移标签关联再删标签"）必须整体成功或整体回滚；
     延迟事务在并发下升级写锁可能失败，直接取写锁更稳。
     """
-    conn = sqlite3.connect(database_path(), timeout=10.0)
+    conn = sqlite3.connect(database_path(), timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     try:
