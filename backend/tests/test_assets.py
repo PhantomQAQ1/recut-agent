@@ -94,6 +94,8 @@ def test_legacy_account_receives_demo_without_restoring_old_presets():
         assert characters["月影剑客"]["id"] == existing.id
         assert characters["月影剑客"]["description"] == "自定义描述"
         assert characters["月影剑客"]["tags"] == []
+        legacy_images = client.get(f"/api/v1/characters/{existing.id}/references").json()
+        assert legacy_images == []  # This edited role must not receive a reference image.
         assert set(tags_by_name(client)) == {preset.name for preset in repo.presets.DEMO_TAGS}
 
         removed = characters["星际勘探员"]

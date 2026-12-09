@@ -313,26 +313,27 @@ def ensure_seeded(user_id: int) -> bool:
             "SELECT version FROM user_asset_packs WHERE user_id = ? AND pack_key = ?",
             (user_id, STARTER_PACK_KEY),
         ).fetchone()
-        if applied and int(applied["version"]) >= STARTER_PACK_VERSION:
-            return False
-
-        now = db.now_iso()
-        new_characters = {}
-        if applied is None:
-            new_characters = _import_starter_pack(
-                conn, user_id, now, legacy_seeded=bool(row["assets_seeded_at"])
+        pack_version = int(applied["version"]) if applied else 0
+        if pack_version < STARTER_PACK_VERSION:
+            now = db.now_iso()
+            new_characters = {}
+            if pack_version < 1:
+                new_characters = _import_starter_pack(
+                    conn, user_id, now, legacy_seeded=bool(row["assets_seeded_at"])
+                )
+            if pack_version < 2:
+                _add_starter_images(conn, user_id, now, new_characters)
+            conn.execute(
+                "INSERT INTO user_asset_packs (user_id, pack_key, version, applied_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(user_id, pack_key) DO UPDATE SET version = excluded.version, applied_at = excluded.applied_at",
+                (user_id, STARTER_PACK_KEY, STARTER_PACK_VERSION, now),
             )
-        _add_starter_images(conn, user_id, now, new_characters)
-        conn.execute(
-            "INSERT INTO user_asset_packs (user_id, pack_key, version, applied_at) VALUES (?, ?, ?, ?) "
-            "ON CONFLICT(user_id, pack_key) DO UPDATE SET version = excluded.version, applied_at = excluded.applied_at",
-            (user_id, STARTER_PACK_KEY, STARTER_PACK_VERSION, now),
-        )
-        conn.execute(
-            "UPDATE users SET assets_seeded_at = COALESCE(assets_seeded_at, ?) WHERE id = ?",
-            (now, user_id),
-        )
-        return True
+            conn.execute(
+                "UPDATE users SET assets_seeded_at = COALESCE(assets_seeded_at, ?) WHERE id = ?",
+                (now, user_id),
+            )
+            return True
+        return False
 
 
 # --------------------------------------------------------------------------- #
