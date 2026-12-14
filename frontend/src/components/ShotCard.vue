@@ -9,6 +9,7 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  Crosshair,
   Focus,
   ImagePlus,
   Link2,
@@ -34,6 +35,8 @@ import {
 const props = defineProps<{
   shot: Shot
   index: number
+  /** 是否与画布当前选中的镜头对应。 */
+  active?: boolean
   model: string
   anchors: string[]
   refining?: boolean
@@ -60,6 +63,7 @@ const emit = defineEmits<{
   injectMissing: [shot: Shot]
   moveUp: []
   moveDown: []
+  locate: []
 }>()
 
 const label = computed(() => `SHOT ${String(props.index + 1).padStart(2, '0')}`)
@@ -144,7 +148,7 @@ function submitRefine() {
 </script>
 
 <template>
-  <article class="shot-card" :id="`shot-card-${index}`" :data-shot-index="index">
+  <article class="shot-card" :class="{ active: props.active }" :id="`shot-card-${index}`" :data-shot-index="index" :aria-current="props.active ? 'true' : undefined">
     <div class="shot-top">
       <div class="shot-index">
         <span class="index-num">{{ String(index + 1).padStart(2, '0') }}</span>
@@ -175,6 +179,15 @@ function submitRefine() {
             <ChevronDown :size="13" />
           </button>
         </div>
+        <button
+          class="shot-locate"
+          type="button"
+          aria-label="在画布中定位"
+          title="在画布中定位这张卡片"
+          @click="emit('locate')"
+        >
+          <Crosshair :size="13" />
+        </button>
         <button
           class="shot-delete"
           type="button"

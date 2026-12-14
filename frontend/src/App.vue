@@ -7,7 +7,8 @@ import CharacterEditor from './components/CharacterEditor.vue'
 import ShotBoard from './components/ShotBoard.vue'
 import RelationCanvas from './components/RelationCanvas.vue'
 import RelationImagePicker from './components/RelationImagePicker.vue'
-import type { RelationCanvasModel, RelationImage, RelationViewport } from './lib/relationCanvas'
+import type { RelationCanvasModel, RelationFocusRequest, RelationImage, RelationViewport } from './lib/relationCanvas'
+import { syncShotNodes } from './lib/canvasSync'
 import StoryboardStrip from './components/StoryboardStrip.vue'
 import PlanPanel from './components/PlanPanel.vue'
 import RefineDialog from './components/RefineDialog.vue'
@@ -360,10 +361,9 @@ function removeShot(shot: Shot) {
   canvasDoc.value = { ...currentCanvas, nodes: currentCanvas.nodes.filter(node => !removedNodes.has(node.id)), edges: currentCanvas.edges.filter(edge => !removedNodes.has(edge.source) && !removedNodes.has(edge.target)) }
   shots.value.splice(index, 1)
   history.commit()
-  // 缩略导航的高亮索引可能已越界，重置掉
-  if (activeShotIndex.value !== null && activeShotIndex.value >= shots.value.length) {
-    activeShotIndex.value = null
-  }
+  // 共享选中索引跟随删除位置校正，避免高亮跳到相邻卡片
+  if (activeShotIndex.value === index) activeShotIndex.value = null
+  else if (activeShotIndex.value !== null && activeShotIndex.value > index) activeShotIndex.value -= 1
   // 清理可能残留的"删除中"微调状态
   if (refineCandidate.value?.after.id === shot.id) refineCandidate.value = null
   if (refiningId.value === shot.id) refiningId.value = null
@@ -880,18 +880,41 @@ let savedRevision = 0
 let saveInFlight: Promise<boolean> | null = null
 const projectTransition = ref(false)
 
-const canvasModel = computed<RelationCanvasModel>(() => {
-  const shotIds = new Set(shots.value.map(shot => shot.id))
-  const nodes = canvasDoc.value.nodes.filter(node => node.type !== 'shot' || (node.shotId != null && shotIds.has(node.shotId)))
-  const existing = new Set(nodes.filter(node => node.type === 'shot').map(node => node.shotId))
-  shots.value.forEach((shot, index) => {
-    if (!existing.has(shot.id)) nodes.push({ id: `shot-${shot.id}`, type: 'shot', shotId: shot.id, x: (index % 4) * 250, y: Math.floor(index / 4) * 200, title: `第 ${index + 1} 镜`, metadata: '' })
-  })
-  const ids = new Set(nodes.map(node => node.id))
-  return { nodes, edges: canvasDoc.value.edges.filter(edge => ids.has(edge.source) && ids.has(edge.target)), viewport: canvasDoc.value.viewport }
-})
+const canvasModel = computed<RelationCanvasModel>(() => syncShotNodes(canvasDoc.value, shots.value))
 function updateCanvas(value: RelationCanvasModel) { canvasDoc.value = value }
 function updateViewport(viewport: RelationViewport) { canvasDoc.value = { ...canvasDoc.value, viewport } }
+/**
+ * 从分镜卡片跳到画布：记录焦点请求，画布挂载后会居中并高亮对应卡片。
+ * nonce 递增，保证连续点同一张卡片也会重新聚焦。
+ */
+const canvasFocus = ref<RelationFocusRequest | null>(null)
+let canvasFocusNonce = 0
+function focusShotOnCanvas(shotId: number) {
+  canvasFocus.value = { shotId, nonce: ++canvasFocusNonce }
+}
+function locateShotInCanvas(index: number) {
+  const shot = shots.value[index]
+  if (!shot) return
+  activeShotIndex.value = index
+  workspaceMode.value = 'canvas'
+  focusShotOnCanvas(shot.id)
+}
+function onCanvasActivate(shotId: number) {
+  const index = shots.value.findIndex(shot => shot.id === shotId)
+  if (index >= 0) activeShotIndex.value = index
+}
+function backToBoard() {
+  workspaceMode.value = 'board'
+  const index = activeShotIndex.value
+  if (index != null) void nextTick(() => scrollToShot(index))
+}
+// 切到画布时自动聚焦当前选中的镜头；没有选中则保持原视口。
+watch(workspaceMode, (next) => {
+  if (next !== 'canvas') return
+  const index = activeShotIndex.value
+  const shot = index != null ? shots.value[index] : null
+  if (shot) focusShotOnCanvas(shot.id)
+})
 function openCanvasShot(id: number) {
   const index = shots.value.findIndex(shot => shot.id === id)
   if (index < 0) return
@@ -1377,9 +1400,9 @@ onBeforeUnmount(() => {
   <PlanPanel :plan="plan" :busy="expanding" :progress="expandProgress" :existing-shots="shots.length" @confirm="confirmPlan" @cancel="cancelPlan" @update="updatePlan" />
   </div>
   <template v-else>
-    <RelationCanvas v-if="workspaceMode === 'canvas'" :key="projectId ?? 'none'" :model-value="canvasModel" :characters="assetCharacters" @update:model-value="updateCanvas" @viewport-change="updateViewport" @edit-shot="openCanvasShot" @select-image="chooseCanvasImage" />
+    <RelationCanvas v-if="workspaceMode === 'canvas'" :key="projectId ?? 'none'" :model-value="canvasModel" :characters="assetCharacters" :shots="shots" :active-shot-id="activeShotIndex != null ? shots[activeShotIndex]?.id ?? null : null" :focus="canvasFocus" @update:model-value="updateCanvas" @viewport-change="updateViewport" @edit-shot="openCanvasShot" @select-image="chooseCanvasImage" @activate-shot="onCanvasActivate" @back-to-board="backToBoard" />
     <template v-else>
-    <ShotBoard :shots="shots" :model="model" :anchors="projectAnchors" :view-mode="viewMode" :refining-id="refiningId" :characters="assetCharacters" :lint-map="lintByShot" :lint-labels="lintLabels" @copy="copyPrompt" @copied="notify" @refine="refineShot" @upload="requestUpload" @remove-reference="removeReference" @remove="removeShot" @bind="openBinding" @inject-missing="injectMissing" @move="moveShot" @add="addShot" />
+    <ShotBoard :shots="shots" :model="model" :anchors="projectAnchors" :view-mode="viewMode" :active-index="activeShotIndex" :refining-id="refiningId" :characters="assetCharacters" :lint-map="lintByShot" :lint-labels="lintLabels" @copy="copyPrompt" @copied="notify" @refine="refineShot" @upload="requestUpload" @remove-reference="removeReference" @remove="removeShot" @bind="openBinding" @inject-missing="injectMissing" @move="moveShot" @add="addShot" @locate="locateShotInCanvas" />
     <StoryboardStrip :shots="shots" :active-index="activeShotIndex" @select="scrollToShot" />
     </template>
   </template>

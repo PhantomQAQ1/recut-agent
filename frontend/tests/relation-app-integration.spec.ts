@@ -59,6 +59,17 @@ test('真实 App：模式切换、角色三视图素材、自动保存刷新恢�
   await expect(canvas).toHaveCount(0)
   await page.getByRole('button', { name: '关系画布', exact: true }).click()
   await expect(node.locator('img')).toHaveAttribute('src', '/api/v1/uploads/42')
+  // 工作台卡片「在画布中定位」→ 画布聚焦同一镜头；返回工作台后卡片保持选中。
+  await page.getByRole('button', { name: '分镜工作台', exact: true }).click()
+  const card = page.locator('#shot-card-0')
+  await card.getByRole('button', { name: '在画布中定位' }).click()
+  await expect(canvas).toBeVisible()
+  await expect(canvas.locator('.node.shot')).toHaveClass(/shot-active/)
+  await expect(canvas.locator('.node.shot')).toContainText('第 1 镜')
+  await page.getByRole('button', { name: '分镜工作台', exact: true }).click()
+  await expect(page.locator('.shot-card.active')).toHaveCount(1)
+  await page.getByRole('button', { name: '关系画布', exact: true }).click()
+  await expect(canvas).toBeVisible()
   await expect.poll(() => saves.some(doc => doc.canvas?.nodes.some((n: any) => n.type === 'character-views' && n.characterId === 7 && n.image?.uploadId === 42 && n.image?.url === '/api/v1/uploads/42'))).toBe(true)
   await page.reload()
   await expect(page.getByLabel('项目标题')).toHaveValue('集成测试')
@@ -67,6 +78,8 @@ test('真实 App：模式切换、角色三视图素材、自动保存刷新恢�
   await node.locator('header').click()
   await expect(characterSelect).toHaveValue('7')
   // 删除为新的独立编辑；撤销应恢复刷新后载入的节点和图片。
+  // 聚焦镜头后视口会保存到居中位置，角色节点可能落在右侧检查器下方，先关闭检查器。
+  await canvas.getByRole('button', { name: '关闭节点信息' }).click()
   await node.getByRole('button', { name: '删除' }).click()
   await expect(node).toHaveCount(0)
   await page.keyboard.press('Control+z')

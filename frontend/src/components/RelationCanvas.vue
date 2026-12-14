@@ -1,13 +1,26 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import type { RelationCanvasModel, RelationCharacter, RelationNode, RelationNodeType } from '../lib/relationCanvas'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import type { RelationCanvasModel, RelationCharacter, RelationFocusRequest, RelationNode, RelationNodeType } from '../lib/relationCanvas'
+import type { Shot } from '../lib/types'
+import { paletteBackground } from '../lib/palettes'
 
-const props = withDefaults(defineProps<{ modelValue: RelationCanvasModel; characters?: RelationCharacter[] }>(), { characters: () => [] })
+const props = withDefaults(defineProps<{
+  modelValue: RelationCanvasModel
+  characters?: RelationCharacter[]
+  /** 分镜工作台的数据源；只用于把 shot 节点渲染成带缩略图的卡片。 */
+  shots?: Shot[]
+  /** 当前选中的镜头 id（与工作台共享）。 */
+  activeShotId?: number | null
+  /** 外部请求聚焦某个镜头卡片；nonce 变化即重新触发。 */
+  focus?: RelationFocusRequest | null
+}>(), { characters: () => [], shots: () => [], activeShotId: null, focus: null })
 const emit = defineEmits<{
   'update:modelValue': [value: RelationCanvasModel]
   'edit-shot': [shotId: number]
   'select-image': [nodeId: string]
   'viewport-change': [viewport: RelationCanvasModel['viewport']]
+  'activate-shot': [shotId: number]
+  'back-to-board': []
 }>()
 const clone = (value: RelationCanvasModel): RelationCanvasModel => ({ nodes: value.nodes.map(n => ({ ...n, image: n.image ? { ...n.image } : n.image })), edges: value.edges.map(e => ({ ...e })), viewport: { ...value.viewport } })
 const state = ref(clone(props.modelValue))
@@ -22,6 +35,98 @@ const nodeById = (id: string) => state.value.nodes.find(n => n.id === id)
 const publish = () => emit('update:modelValue', clone(state.value))
 const uid = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
 const zoomPercent = computed(() => Math.round(state.value.viewport.zoom * 100))
+
+// ---- 分镜卡片投影 ---------------------------------------------------------
+// 画布只存节点；镜头标题/参数/首帧从工作台实时读取，避免两边各存一份后漂移。
+const shotEntries = computed(
+  () => new Map((props.shots ?? []).map((shot, index) => [shot.id, { shot, index }] as const)),
+)
+function shotEntry(node: RelationNode) {
+  if (node.type !== 'shot' || node.shotId == null) return undefined
+  return shotEntries.value.get(node.shotId)
+}
+/** 镜号永远跟随工作台顺序；没有 shots 数据时退回节点自带标题。 */
+function nodeTitle(node: RelationNode) {
+  const entry = shotEntry(node)
+  return entry ? `第 ${entry.index + 1} 镜` : node.title
+}
+function shotCardTitle(node: RelationNode) {
+  return shotEntry(node)?.shot.title?.trim() || node.title
+}
+function thumbFor(node: RelationNode): string {
+  const reference = shotEntry(node)?.shot.reference_image_id
+  if (reference) return `/api/v1/uploads/${reference}`
+  const uploadId = node.image?.uploadId
+  if (uploadId == null || !Number.isSafeInteger(uploadId) || uploadId <= 0) return ''
+  return `/api/v1/uploads/${uploadId}`
+}
+function gradientFor(node: RelationNode) {
+  return paletteBackground(shotEntry(node)?.shot.palette ?? '')
+}
+function metaFor(node: RelationNode): string[] {
+  const shot = shotEntry(node)?.shot
+  return shot ? [shot.duration, shot.scale, shot.lens].filter(Boolean) : []
+}
+const shotCount = computed(() => (props.shots ?? []).length)
+
+// ---- 只看分镜 / 聚焦 / 顺序连线 -------------------------------------------
+const onlyShots = ref(false)
+const visibleNodes = computed(() =>
+  onlyShots.value ? state.value.nodes.filter((node) => node.type === 'shot') : state.value.nodes,
+)
+const visibleIds = computed(() => new Set(visibleNodes.value.map((node) => node.id)))
+const visibleEdges = computed(() =>
+  state.value.edges.filter((edge) => visibleIds.value.has(edge.source) && visibleIds.value.has(edge.target)),
+)
+const pulseId = ref<string | null>(null)
+let pulseTimer: number | undefined
+function centerNode(node: RelationNode) {
+  const rect = stage.value?.getBoundingClientRect()
+  const zoom = Math.max(0.8, Math.min(1.15, state.value.viewport.zoom))
+  if (rect) {
+    state.value.viewport = {
+      x: rect.width / 2 - (node.x + width / 2) * zoom,
+      y: rect.height / 2 - (node.y + labelHeight + height / 2) * zoom,
+      zoom,
+    }
+    emit('viewport-change', { ...state.value.viewport })
+  }
+  selected.value = node.id
+  pulseId.value = node.id
+  if (node.type === 'shot' && node.shotId != null) emit('activate-shot', node.shotId)
+  window.clearTimeout(pulseTimer)
+  pulseTimer = window.setTimeout(() => { pulseId.value = null }, 1800)
+}
+function focusShot(shotId: number) {
+  const node = state.value.nodes.find((item) => item.type === 'shot' && item.shotId === shotId)
+  if (node) centerNode(node)
+}
+watch(() => props.focus, (request) => {
+  if (!request) return
+  void nextTick(() => {
+    window.requestAnimationFrame(() => focusShot(request.shotId))
+  })
+}, { immediate: true })
+
+/** 相邻镜头之间的顺序提示线；与用户手连的关系线分开渲染。 */
+const sequencePairs = computed(() => {
+  if (!props.shots?.length) return [] as Array<[RelationNode, RelationNode]>
+  const nodes = new Map(
+    state.value.nodes.filter((node) => node.type === 'shot' && node.shotId != null).map((node) => [node.shotId, node]),
+  )
+  const ordered = props.shots
+    .map((shot) => nodes.get(shot.id))
+    .filter((node): node is RelationNode => Boolean(node))
+  return ordered.slice(1).map((node, index) => [ordered[index]!, node] as [RelationNode, RelationNode])
+})
+function sequencePath([from, to]: [RelationNode, RelationNode]) {
+  const x1 = from.x + width / 2
+  const y1 = from.y + labelHeight + height
+  const x2 = to.x + width / 2
+  const y2 = to.y
+  const bend = Math.max(36, Math.abs(y2 - y1) / 2)
+  return `M${x1},${y1} C${x1},${y1 + bend} ${x2},${y2 - bend} ${x2},${y2}`
+}
 
 /** 画布用的线性图标，避免为单个组件引入图标库依赖。 */
 const ICONS: Record<string, string[]> = {
@@ -42,6 +147,7 @@ const ICONS: Record<string, string[]> = {
   zoomOut: ['M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z', 'M20 20l-4-4', 'M8 11h6'],
   close: ['M6 6l12 12', 'M18 6L6 18'],
   film: ['M4 6h16v13H4z', 'M4 10h16', 'M8 6l1.5-3', 'M14 6l1.5-3'],
+  board: ['M4 5h16v14H4z', 'M4 10h16', 'M9 5v14'],
   first: ['M4 5v14', 'M8 7h12v10H8z'],
   last: ['M8 7h12v10H8z', 'M20 5v14'],
   sparkle: ['M12 3.5l1.9 5.1 5.1 1.9-5.1 1.9L12 17.5l-1.9-5.1L5 10.5l5.1-1.9z'],
@@ -173,7 +279,7 @@ function guardClick(event: MouseEvent) {
   event.preventDefault()
   event.stopPropagation()
 }
-onBeforeUnmount(() => { clearGesture(); window.removeEventListener('keydown', onKey) })
+onBeforeUnmount(() => { clearGesture(); window.clearTimeout(pulseTimer); window.removeEventListener('keydown', onKey) })
 onMounted(() => window.addEventListener('keydown', onKey))
 function onKey(event: KeyboardEvent) {
   if (event.key !== 'Escape') return
@@ -195,6 +301,24 @@ function finishLink(id: string) {
 function onNodeClick(node: RelationNode) {
   selected.value = node.id
   finishLink(node.id)
+  if (node.type === 'shot' && node.shotId != null) emit('activate-shot', node.shotId)
+}
+function onNodeDoubleClick(node: RelationNode) {
+  if (node.type === 'shot' && node.shotId != null) emit('edit-shot', node.shotId)
+}
+/** 按工作台当前顺序重排 shot 节点，自由节点保持不动。 */
+function arrangeShots() {
+  const order = new Map((props.shots ?? []).map((shot, index) => [shot.id, index]))
+  const nodes = state.value.nodes
+    .filter((node) => node.type === 'shot' && node.shotId != null && order.has(node.shotId))
+    .sort((a, b) => (order.get(a.shotId!) ?? 0) - (order.get(b.shotId!) ?? 0))
+  if (!nodes.length) { arrange(); return }
+  nodes.forEach((node, index) => {
+    node.x = (index % 4) * 250
+    node.y = Math.floor(index / 4) * 200
+  })
+  publish()
+  fit()
 }
 function useLinkButton(id: string) {
   if (connecting.value && connecting.value !== id) finishLink(id)
@@ -248,8 +372,11 @@ function edgeMid(edge: { source: string; target: string }) {
   <section class="relation-canvas" aria-label="关系画布" @pointerdown.capture="suppressClick = false" @click.capture="guardClick">
     <div ref="stage" class="stage" @pointerdown="begin($event, 'pan')" @lostpointercapture.self="cancelPointer" @wheel.prevent="wheel">
       <div class="world" :style="{ transform: `translate(${state.viewport.x}px, ${state.viewport.y}px) scale(${state.viewport.zoom})` }">
+        <svg class="sequence-edges" aria-hidden="true">
+          <path v-for="(pair, index) in sequencePairs" :key="`seq-${index}`" class="sequence-path" :d="sequencePath(pair)" />
+        </svg>
         <svg class="edges" aria-label="连线">
-          <g v-for="edge in state.edges" :key="edge.id" class="edge-group" :class="{ active: selected === edge.source || selected === edge.target }">
+          <g v-for="edge in visibleEdges" :key="edge.id" class="edge-group" :class="{ active: selected === edge.source || selected === edge.target }">
             <template v-if="anchors(edge)">
               <path class="edge-path" :d="pathData(anchors(edge))" />
               <text class="edge-delete" :x="edgeMid(edge).x" :y="edgeMid(edge).y" @pointerdown.stop @click.stop="removeEdge(edge.id)">×</text>
@@ -258,22 +385,43 @@ function edgeMid(edge: { source: string; target: string }) {
           <path v-if="previewPath" class="edge-preview" :d="previewPath" aria-hidden="true" />
         </svg>
         <article
-          v-for="node in state.nodes" :key="node.id" class="node"
-          :class="[node.type, { selected: selected === node.id, armed: connecting && connecting !== node.id, linking: connecting === node.id || linkPreview?.source === node.id }]"
+          v-for="node in visibleNodes" :key="node.id" class="node"
+          :class="[node.type, { selected: selected === node.id, armed: connecting && connecting !== node.id, linking: connecting === node.id || linkPreview?.source === node.id, 'shot-active': node.type === 'shot' && node.shotId === activeShotId, pulse: pulseId === node.id }]"
           :style="{ left: `${node.x}px`, top: `${node.y}px` }"
-          @pointerdown.stop="begin($event, 'node', node)" @click.stop="onNodeClick(node)"
+          @pointerdown.stop="begin($event, 'node', node)" @click.stop="onNodeClick(node)" @dblclick.stop="onNodeDoubleClick(node)"
         >
-          <header class="node-label" :title="`${labels[node.type]}：${node.title}`">
+          <header class="node-label" :title="`${labels[node.type]}：${nodeTitle(node)}`">
             <span class="node-kind"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path v-for="(d, i) in ICONS[NODE_ICON[node.type]]" :key="i" :d="d" /></svg></span>
-            <span class="node-title">{{ node.title }}</span>
+            <span class="node-title">{{ nodeTitle(node) }}</span>
             <span class="node-type">{{ labels[node.type] }}</span>
           </header>
           <div class="node-card">
-            <img v-if="node.image && Number.isSafeInteger(node.image.uploadId) && node.image.uploadId > 0" :src="`/api/v1/uploads/${node.image.uploadId}`" :alt="node.title" draggable="false" />
-            <div v-else class="node-empty">
-              <svg class="icon placeholder" viewBox="0 0 24 24" aria-hidden="true"><path v-for="(d, i) in ICONS[NODE_ICON[node.type]]" :key="i" :d="d" /></svg>
-              <p>{{ node.metadata || '暂无内容' }}</p>
-            </div>
+            <template v-if="node.type === 'shot'">
+              <div class="node-shot">
+                <img v-if="thumbFor(node)" :src="thumbFor(node)" :alt="shotCardTitle(node)" draggable="false" />
+                <div v-else class="node-shot-art" :style="{ backgroundImage: gradientFor(node) }">
+                  <svg class="icon placeholder" viewBox="0 0 24 24" aria-hidden="true"><path v-for="(d, i) in ICONS.film" :key="i" :d="d" /></svg>
+                  <span class="node-shot-scene">{{ shotEntry(node)?.shot.description || '待补首帧' }}</span>
+                </div>
+                <div class="node-shot-scrim"></div>
+                <div class="node-shot-info">
+                  <span class="node-shot-no">SHOT {{ String((shotEntry(node)?.index ?? 0) + 1).padStart(2, '0') }}</span>
+                  <strong class="node-shot-title">{{ shotCardTitle(node) }}</strong>
+                  <div class="node-shot-meta">
+                    <span v-for="item in metaFor(node)" :key="item">{{ item }}</span>
+                    <span v-if="!metaFor(node).length">待补充参数</span>
+                  </div>
+                </div>
+                <span class="node-shot-badge">{{ thumbFor(node) ? '参考首帧' : '待补首帧' }}</span>
+              </div>
+            </template>
+            <template v-else>
+              <img v-if="node.image && Number.isSafeInteger(node.image.uploadId) && node.image.uploadId > 0" :src="`/api/v1/uploads/${node.image.uploadId}`" :alt="node.title" draggable="false" />
+              <div v-else class="node-empty">
+                <svg class="icon placeholder" viewBox="0 0 24 24" aria-hidden="true"><path v-for="(d, i) in ICONS[NODE_ICON[node.type]]" :key="i" :d="d" /></svg>
+                <p>{{ node.metadata || '暂无内容' }}</p>
+              </div>
+            </template>
             <div class="node-actions" @pointerdown.stop>
               <button type="button" :aria-label="connecting === node.id ? '取消连线' : '连线'" :title="connecting === node.id ? '取消连线' : '连线到其他节点'" @click.stop="useLinkButton(node.id)">
                 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path v-for="(d, i) in ICONS.link" :key="i" :d="d" /></svg>
@@ -285,11 +433,11 @@ function edgeMid(edge: { source: string; target: string }) {
           </div>
           <button
             type="button" class="port port-input" :class="{ 'drop-target': linkPreview?.target === node.id }"
-            :aria-label="`${node.title} 输入端口`" title="输入端口"
+            :aria-label="`${nodeTitle(node)} 输入端口`" title="输入端口"
             :data-input-for="node.id" @pointerdown.stop @click.stop="finishLink(node.id)"
           ></button>
           <button
-            type="button" class="port port-output" :aria-label="`${node.title} 输出端口`" title="输出端口"
+            type="button" class="port port-output" :aria-label="`${nodeTitle(node)} 输出端口`" title="输出端口"
             :aria-pressed="connecting === node.id"
             @pointerdown.stop="begin($event, 'link', node)" @click.stop="armLink(node.id)"
           ></button>
@@ -301,13 +449,28 @@ function edgeMid(edge: { source: string; target: string }) {
       <span class="canvas-mark"></span>
       <strong>关系画布</strong>
       <span class="bar-divider"></span>
-      <span class="bar-stat">{{ state.nodes.length }} 节点 · {{ state.edges.length }} 关系</span>
-      <span class="bar-hint">连线仅用于整理关系，不参与生成</span>
+      <span class="bar-stat">{{ shotCount }} 镜 · {{ state.nodes.length }} 节点 · {{ state.edges.length }} 关系</span>
+      <span class="bar-hint">双击镜头卡片可回到分镜工作台</span>
     </div>
 
     <nav class="rail" aria-label="画布工具">
       <button v-for="type in addTypes" :key="type" type="button" class="rail-btn" :aria-label="`＋${labels[type]}`" :title="labels[type]" @click="add(type)">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path v-for="(d, i) in ICONS[NODE_ICON[type]]" :key="i" :d="d" /></svg>
+      </button>
+      <span class="rail-divider"></span>
+      <button
+        type="button" class="rail-btn" :class="{ on: onlyShots }"
+        :aria-label="onlyShots ? '显示全部节点' : '只看分镜'" :aria-pressed="onlyShots"
+        :title="onlyShots ? '显示全部节点' : '只看分镜'"
+        @click="onlyShots = !onlyShots"
+      >
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path v-for="(d, i) in ICONS.film" :key="i" :d="d" /></svg>
+      </button>
+      <button type="button" class="rail-btn" aria-label="按分镜顺序重排" title="按分镜顺序重排" @click="arrangeShots">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path v-for="(d, i) in ICONS.grid" :key="i" :d="d" /></svg>
+      </button>
+      <button type="button" class="rail-btn" aria-label="回到分镜工作台" title="回到分镜工作台" @click="emit('back-to-board')">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path v-for="(d, i) in ICONS.board" :key="i" :d="d" /></svg>
       </button>
       <span class="rail-divider"></span>
       <button type="button" class="rail-btn" aria-label="自动整理" title="自动整理" @click="arrange">
@@ -344,7 +507,8 @@ function edgeMid(edge: { source: string; target: string }) {
         </button>
       </div>
       <p class="inspector-type">{{ labels[active.type] }}</p>
-      <label>标题 <input v-model="active.title" @input="publish" /></label>
+      <label v-if="active.type === 'shot'">镜头 <input :value="`${nodeTitle(active)} · ${shotCardTitle(active)}`" readonly /></label>
+      <label v-else>标题 <input v-model="active.title" @input="publish" /></label>
       <label>元数据 <textarea v-model="active.metadata" rows="4" placeholder="补充说明、参考方向或备注" @input="publish" /></label>
       <button v-if="active.type === 'shot'" type="button" class="primary" :disabled="active.shotId == null" @click="active.shotId != null && emit('edit-shot', active.shotId)">打开分镜</button>
       <template v-else>
@@ -462,4 +626,26 @@ button, input, textarea, select { font: inherit; }
   .inspector { top: auto; right: 10px; left: 10px; bottom: 58px; width: auto; max-height: 46%; }
   .connect-hint { top: 54px; }
 }
+
+/* ---- 分镜卡片与工作台联动状态 ---- */
+.node-shot { position: relative; height: 100%; }
+.node-shot-art { display: grid; place-content: center; justify-items: center; gap: 8px; height: 100%; padding: 0 14px; background-size: cover; background-position: center; text-align: center; }
+.node-shot-art .placeholder { width: 26px; height: 26px; color: #ffffff55; stroke-width: 1.3; }
+.node-shot-scene { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; letter-spacing: .5px; color: #ffffffb0; }
+.node-shot-scrim { position: absolute; inset: 0; background: linear-gradient(180deg, #0000 34%, #000000d9 100%); pointer-events: none; }
+.node-shot-info { position: absolute; left: 10px; right: 10px; bottom: 9px; display: grid; gap: 2px; pointer-events: none; }
+.node-shot-no { font: 9px 'DM Mono', monospace; letter-spacing: 1px; color: #fbbf24; }
+.node-shot-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; color: #f8fafc; text-shadow: 0 1px 4px #000000aa; }
+.node-shot-meta { display: flex; gap: 5px; overflow: hidden; }
+.node-shot-meta span { padding: 1px 5px; border: 1px solid #ffffff22; border-radius: 999px; background: #0f172a99; font-size: 9px; color: #cbd5e1; white-space: nowrap; }
+.node-shot-badge { position: absolute; top: 8px; left: 8px; padding: 2px 7px; border: 1px solid #ffffff33; border-radius: 999px; background: #0f172acc; font-size: 9px; color: #e2e8f0; letter-spacing: .3px; }
+.node.shot-active .node-card { border-color: #f59e0b99; box-shadow: 0 0 0 1px #f59e0b66, 0 14px 34px #00000080; }
+.node.pulse .node-card { animation: node-pulse 1.4s ease; }
+@keyframes node-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 #f59e0b00; }
+  35% { box-shadow: 0 0 0 4px #f59e0b66, 0 0 32px #f59e0b55; }
+}
+.sequence-edges { position: absolute; width: 1px; height: 1px; overflow: visible; pointer-events: none; }
+.sequence-path { fill: none; stroke: #f59e0b55; stroke-width: 1.4; stroke-dasharray: 5 6; }
+.rail-btn.on { background: #2a2415; border-color: #f59e0b44; color: #fbbf24; }
 </style>

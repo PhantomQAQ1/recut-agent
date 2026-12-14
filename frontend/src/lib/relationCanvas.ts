@@ -18,3 +18,8 @@ export type RelationViewport = { x: number; y: number; zoom: number }
 export type RelationCanvasModel = { nodes: RelationNode[]; edges: RelationEdge[]; viewport: RelationViewport }
 export type RelationCharacter = { id: number; name: string }
 export type RelationReference = { upload_id: number; url: string; character_id?: number | null }
+/**
+ * 请求画布把某个镜头节点移到视野中央。
+ * nonce 让「重复定位同一个镜头」也能触发一次新的聚焦动画。
+ */
+export type RelationFocusRequest = { shotId: number; nonce: number }

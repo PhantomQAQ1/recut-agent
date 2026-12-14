@@ -277,3 +277,9 @@
 .lint-summary.warn{color:#e8a46a}
 .scene-placeholder{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;color:#a9b7c9aa;font-size:9px;letter-spacing:1px}
 .export-lint{display:flex;align-items:center;gap:5px;margin:8px 0 0;padding:6px 8px;border:1px solid #6b3a1f;border-radius:5px;background:#1b1009;color:#e8a46a;font-size:9px}
+/* 分镜工作台 ↔ 关系画布联动：选中卡片与定位按钮 */
+.shot-card.active{outline:1px solid #f59e0b99;outline-offset:2px;box-shadow:0 0 0 1px #f59e0b33,0 18px 42px #0000004d}
+.shot-card.active .shot-index .index-num{background:#f59e0b;color:#111827}
+.shot-locate{display:grid;place-items:center;width:26px;height:26px;padding:0;border:1px solid #1e293b;border-radius:7px;background:#0a1120;color:#94a3b8}
+.shot-locate:hover{border-color:#f59e0b66;color:#fbbf24}
+.shot-locate:focus-visible{outline:2px solid #f59e0b;outline-offset:1px}

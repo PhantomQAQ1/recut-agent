@@ -21,13 +21,21 @@ test.beforeEach(async ({ page }) => {
     const state = reactive({
       model: { nodes: [], edges: [], viewport: { x: 30, y: 30, zoom: 1 } } as RelationCanvasModel,
       updates: 0, viewportUpdates: 0, selectedImageNode: '', mode: true,
+      shots: [] as any[], activeShotId: null as number | null, focus: null as { shotId: number; nonce: number } | null,
+      activatedShot: null as number | null, openedShot: null as number | null, backToBoard: 0,
     })
     ;(window as any).canvasTest = state
     createApp({ render: () => state.mode ? h(Canvas, {
       modelValue: state.model,
+      shots: state.shots,
+      activeShotId: state.activeShotId,
+      focus: state.focus,
       'onUpdate:modelValue': (value: RelationCanvasModel) => { state.updates++; state.model = value },
       onSelectImage: (id: string) => { state.selectedImageNode = id },
       onViewportChange: (viewport: RelationCanvasModel['viewport']) => { state.viewportUpdates++; state.model.viewport = viewport },
+      onActivateShot: (id: number) => { state.activatedShot = id; state.activeShotId = id },
+      onEditShot: (id: number) => { state.openedShot = id },
+      onBackToBoard: () => { state.backToBoard++ },
     }) : h('div', '分镜工作台') }).mount('#app')
   })
 })
@@ -191,4 +199,59 @@ test('选择图片事件传递节点 ID，宿主更新后切换画布仍保留�
   await expect(canvas).toHaveCount(0)
   await page.evaluate(() => { (window as any).canvasTest.mode = true })
   await expect(canvas.locator('img')).toHaveAttribute('src', '/api/v1/uploads/42')
+})
+
+test('分镜卡片在画布中呈现镜号与参数，支持顺序线、只看分镜、聚焦和按序重排', async ({ page }) => {
+  const canvas = page.getByRole('region', { name: '关系画布' })
+  await page.evaluate(() => {
+    const state = (window as any).canvasTest
+    state.shots = [
+      { id: 7, title: '云海日出', duration: '4s', scale: '中景', lens: '35mm', palette: 'from-amber-950 via-orange-950 to-slate-950', scene: '山巅', description: '', prompt: '', runwayPrompt: '', edit: '', move: '推' },
+      { id: 9, title: '古道追光', duration: '6s', scale: '全景', lens: '24mm', palette: 'from-teal-950 via-emerald-950 to-slate-950', scene: '古道', description: '', prompt: '', runwayPrompt: '', edit: '', move: '移' },
+    ]
+    state.model = {
+      nodes: [
+        { id: 'shot-7', type: 'shot', shotId: 7, title: '第 1 镜', metadata: '', x: 100, y: 80 },
+        { id: 'shot-9', type: 'shot', shotId: 9, title: '第 2 镜', metadata: '', x: 420, y: 80 },
+        { id: 'reference', type: 'reference', title: '参考图', metadata: '', x: 180, y: 330 },
+      ],
+      edges: [],
+      viewport: { x: 0, y: 0, zoom: 1 },
+    }
+    state.activeShotId = 7
+  })
+  const shotNodes = canvas.locator('.node.shot')
+  await expect(shotNodes).toHaveCount(2)
+  await expect(shotNodes.nth(0)).toContainText('第 1 镜')
+  await expect(shotNodes.nth(0)).toContainText('SHOT 01')
+  await expect(shotNodes.nth(0)).toContainText('云海日出')
+  await expect(shotNodes.nth(0)).toContainText('待补首帧')
+  await expect(shotNodes.nth(0)).toContainText('4s')
+  await expect(canvas.locator('.sequence-path')).toHaveCount(1)
+
+  await canvas.getByRole('button', { name: '只看分镜' }).click()
+  await expect(canvas.locator('.node')).toHaveCount(2)
+  await canvas.getByRole('button', { name: '显示全部节点' }).click()
+  await expect(canvas.locator('.node')).toHaveCount(3)
+
+  await page.evaluate(() => { (window as any).canvasTest.focus = { shotId: 9, nonce: 1 } })
+  await expect(shotNodes.nth(1)).toHaveClass(/pulse/)
+  await expect(shotNodes.nth(1)).toHaveClass(/shot-active/)
+  const stageBox = (await canvas.locator('.stage').boundingBox())!
+  const nodeBox = (await shotNodes.nth(1).boundingBox())!
+  expect(Math.abs(nodeBox.x + nodeBox.width / 2 - (stageBox.x + stageBox.width / 2))).toBeLessThan(60)
+  expect(Math.abs(nodeBox.y + nodeBox.height / 2 - (stageBox.y + stageBox.height / 2))).toBeLessThan(60)
+
+  await shotNodes.nth(1).locator('header').click()
+  expect(await page.evaluate(() => (window as any).canvasTest.activatedShot)).toBe(9)
+  await shotNodes.nth(1).locator('header').dblclick()
+  expect(await page.evaluate(() => (window as any).canvasTest.openedShot)).toBe(9)
+
+  await canvas.getByRole('button', { name: '按分镜顺序重排' }).click()
+  const positions = await page.evaluate(() =>
+    (window as any).canvasTest.model.nodes
+      .filter((node: any) => node.type === 'shot')
+      .map((node: any) => [node.shotId, node.x, node.y]),
+  )
+  expect(positions).toEqual([[7, 0, 0], [9, 250, 0]])
 })

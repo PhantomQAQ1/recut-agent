@@ -11,6 +11,8 @@ const props = defineProps<{
   model: string
   anchors: string[]
   viewMode: 'grid' | 'list'
+  /** 当前选中的镜头（与画布共享），用于高亮对应卡片。 */
+  activeIndex?: number | null
   refiningId?: number | null
   characters?: CharacterLike[]
   lintMap?: Record<number, PromptLint>
@@ -27,6 +29,7 @@ const emit = defineEmits<{
   bind: [shot: Shot]
   injectMissing: [shot: Shot]
   move: [payload: { from: number; to: number }]
+  locate: [index: number]
   add: []
 }>()
 
@@ -78,6 +81,7 @@ const driftByShot = computed(() => {
       :key="shot.id"
       :shot="shot"
       :index="index"
+      :active="props.activeIndex === index"
       :model="props.model"
       :anchors="props.anchors"
       :refining="props.refiningId === shot.id"
@@ -96,6 +100,7 @@ const driftByShot = computed(() => {
       @remove="emit('remove', $event)"
       @bind="emit('bind', $event)"
       @inject-missing="emit('injectMissing', $event)"
+      @locate="emit('locate', index)"
       @move-up="emit('move', { from: index, to: index - 1 })"
       @move-down="emit('move', { from: index, to: index + 1 })"
     />
