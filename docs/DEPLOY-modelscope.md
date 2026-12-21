@@ -79,6 +79,11 @@ commit=$(git commit-tree "$(git rev-parse 'main^{tree}')" -p FETCH_HEAD -m "chor
 git push modelscope "$commit:master"
 ```
 
+> ⚠️ 空间仓库的 pre-receive hook 拒收**单个大于 10 MiB** 的文件，报 `COMMIT_POLICY_CAPACITY_REJECTED`，
+> 提示形如 `Your push was rejected because it contains non-LFS files larger than 10 MiB`。
+> 同步前先查一遍：`git ls-tree -r -l main` 的第 4 列是字节数，超过 10485760 的路径要么移出版本管理
+> （本地保留、塞进 `.gitignore`），要么走 git LFS。`poster/preview.png` 就是因此被移出的。
+
 ### 2.4 用 OpenAPI 配置变量并上线
 
 基础地址 `https://modelscope.cn/openapi/v1`，认证 `Authorization: Bearer <令牌>`：

@@ -45,3 +45,5 @@ backend/_probe_db.py
 # 海报生成的中间截图
 poster/.chrome-profile/
 poster/_*.png
+# 创空间仓库拒收单个 > 10 MiB 的文件，预览图不参与版本管理（用 poster/build.ps1 本地重生成）
+poster/preview.png
