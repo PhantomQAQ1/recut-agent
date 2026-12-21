@@ -23,10 +23,13 @@ from starlette.concurrency import run_in_threadpool
 import assets
 import character_references
 import auth
+import audit
+import continuity
 import data_port
 import db
 import deps
 import exports
+import negative_prompt
 import overseas_export
 import visual_semantic_check
 import forward_adapter
@@ -35,6 +38,7 @@ import anchor_kit
 import prompt_builder
 import prompt_lint
 import projects
+import repair
 import repositories
 import reverse_mcp
 import security
@@ -56,6 +60,12 @@ from errors import (
     ValidationRejected,
 )
 from schemas import (
+    AuditIssueOut,
+    AuditRequest,
+    AuditResponse,
+    CharacterRef,
+    ContinuityRequest,
+    ContinuityResponse,
     ExpandShotRequest,
     ExpandShotResponse,
     GenerateRequest,
@@ -68,8 +78,12 @@ from schemas import (
     PlatformFillRequest,
     PlatformFillResponse,
     PlatformVariant,
+    QualitySummary,
     RefineRequest,
     RefineResponse,
+    RepairApplied,
+    RepairRequest,
+    RepairResponse,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s [%(name)s] %(message)s")
@@ -243,12 +257,21 @@ async def bootstrap_status() -> dict[str, object]:
     """部署自检：库里有没有账号、数据落在哪个路径。
 
     只暴露数量、路径和布尔值，不含任何凭据。
-    判断持久化是否生效就看 db_path / upload_dir 是否在 /mnt/workspace 下。
+    persistent 表示路径位于 ModelScope 持久卷目录；其他平台需按其卷路径配置。
     """
     users = repositories.list_users()
-    db_path = db.database_path()
+    db_path = str(Path(db.database_path()).resolve())
     upload_dir = str(Path(settings.upload_dir).resolve())
-    persistent = db_path.startswith("/mnt/workspace") and upload_dir.startswith("/mnt/workspace")
+    persistent_root = Path("/mnt/workspace").resolve()
+
+    def is_under_persistent_root(value: str) -> bool:
+        try:
+            Path(value).relative_to(persistent_root)
+            return True
+        except ValueError:
+            return False
+
+    persistent = is_under_persistent_root(db_path) and is_under_persistent_root(upload_dir)
     return {
         "users": len(users),
         "bootstrap_configured": bool(
@@ -273,7 +296,11 @@ async def generate_storyboard(
     """创意 → 分镜脚本。"""
     try:
         plan, demo = await forward_adapter.agent_plan(request)
-        shots = [item.agent_shot for item in plan.shots if item.agent_shot is not None]
+        shots = [
+            negative_prompt.attach(item.agent_shot)
+            for item in plan.shots
+            if item.agent_shot is not None
+        ]
     except AppError as exc:
         logger.warning("生成分镜失败（user=%s）：%s", user.id, exc)
         raise _http_error(exc) from exc
@@ -321,6 +348,33 @@ async def reverse_storyboard(
     return GenerateResponse(shots=shots)
 
 
+def _audit_payload(data: dict) -> AuditResponse:
+    """把 audit.AuditReport.to_dict() 的结果转成响应模型。"""
+
+    return AuditResponse(
+        score=int(data.get("score", 100)),
+        blocked=bool(data.get("blocked", False)),
+        errors=int(data.get("errors", 0)),
+        warnings=int(data.get("warnings", 0)),
+        infos=int(data.get("infos", 0)),
+        issues=[AuditIssueOut(**item) for item in data.get("issues", [])],
+        severity_labels=audit.SEVERITY_LABELS,
+        fix_labels=audit.FIX_LABELS,
+    )
+
+
+def _quality_summary(report: audit.AuditReport) -> QualitySummary:
+    payload = _audit_payload(report.to_dict())
+    return QualitySummary(
+        score=payload.score,
+        blocked=payload.blocked,
+        errors=payload.errors,
+        warnings=payload.warnings,
+        infos=payload.infos,
+        issues=payload.issues,
+    )
+
+
 @app.post("/api/v1/storyboard/plan", response_model=PlanResponse)
 async def plan_storyboard(
     request: GenerateRequest, user=Depends(require_user)
@@ -331,8 +385,16 @@ async def plan_storyboard(
     except AppError as exc:
         logger.warning("生成镜头计划失败（user=%s）：%s", user.id, exc)
         raise _http_error(exc) from exc
-    logger.info("镜头计划成功：user=%s, %d 镜 / %ds", user.id, len(plan.shots), plan.total_seconds)
-    return PlanResponse(plan=plan)
+    quality = audit.audit_plan(plan, platform=request.model)
+    logger.info(
+        "镜头计划成功：user=%s, %d 镜 / %ds，体检 %d 分（%d error）",
+        user.id,
+        len(plan.shots),
+        plan.total_seconds,
+        quality.score,
+        quality.count("error"),
+    )
+    return PlanResponse(plan=plan, quality=_quality_summary(quality))
 
 
 @app.post("/api/v1/storyboard/shot", response_model=ExpandShotResponse)
@@ -373,6 +435,11 @@ async def expand_storyboard_shot(
                                            "scale": selected.scale, "lens": selected.lens,
                                            "move": selected.move, "platform_prompts": {}, "platform_source": ""})
             shot = prompt_builder.apply(shot, anchors=anchors, style=payload.style, platform=payload.model)
+        # 负向词由后端按这一镜的事实拼，模型与前端都不参与，避免跨镜漂移。
+        shot = negative_prompt.attach(
+            shot,
+            has_characters=bool(shot.character_ids or payload.character_ids),
+        )
     except AppError as exc:
         logger.warning("展开第 %s 镜失败（user=%s）：%s", payload.index, user.id, exc)
         raise _http_error(exc) from exc
@@ -482,6 +549,93 @@ async def refine_storyboard_shot(
         logger.warning("镜头微调失败（user=%s）：%s", user.id, exc)
         raise _http_error(exc) from exc
     return RefineResponse(shot=shot)
+
+
+# --------------------------------------------------------------------------- #
+# H1–H4：体检 / 规则表 / 连续性账本 / 自动修复
+# --------------------------------------------------------------------------- #
+
+
+@app.post("/api/v1/storyboard/audit", response_model=AuditResponse)
+async def audit_storyboard(payload: AuditRequest, user=Depends(require_user)) -> AuditResponse:
+    """H2：整片体检。纯规则，不调模型，前端可以随每次保存跑一次。
+
+    与 /lint 的分工：/lint 回答「这张卡缺哪一段」，/audit 回答「这条片子会崩在哪」。
+    两者共用 prompt_lint，所以段名和标签不会打架。
+    """
+
+    def anchors_for(shot) -> list[str]:
+        return anchor_kit.anchor_tokens(
+            anchor_kit.resolve(payload.character_anchors, payload.anchors, shot.character_ids)
+        )
+
+    report = audit.audit_shots(payload.shots, anchors_for=anchors_for, platform=payload.platform)
+    logger.info(
+        "分镜体检：user=%s, %d 镜, %d 分, %d error",
+        user.id,
+        len(payload.shots),
+        report.score,
+        report.count("error"),
+    )
+    return _audit_payload(report.to_dict())
+
+
+@app.get("/api/v1/storyboard/rules")
+def storyboard_rules(user=Depends(require_user)) -> dict:
+    """H3：规则清单。前端用它渲染「这条为什么算问题」的说明，避免两端各写一份文案。"""
+
+    return {
+        "status": "ok",
+        "rules": audit.rule_index(),
+        "severity_labels": audit.SEVERITY_LABELS,
+        "fix_labels": audit.FIX_LABELS,
+    }
+
+
+@app.post("/api/v1/storyboard/continuity", response_model=ContinuityResponse)
+async def continuity_storyboard(
+    payload: ContinuityRequest, user=Depends(require_user)
+) -> ContinuityResponse:
+    """H4：跨镜连续性账本。由当前故事板派生，不落库（跟着 storyboard JSON 一起存）。"""
+
+    characters = {item.id: item.name for item in payload.characters if item.name.strip()}
+    ledger = continuity.build(payload.shots, characters=characters)
+    return ContinuityResponse(
+        schema_version=continuity.LEDGER_SCHEMA,
+        ledger=ledger,
+        markdown=continuity.markdown(ledger),
+    )
+
+
+@app.post("/api/v1/storyboard/repair", response_model=RepairResponse)
+async def repair_storyboard(payload: RepairRequest, user=Depends(require_user)) -> RepairResponse:
+    """H1：一键修复。先确定性补齐，再把补不动的交给定向重写。"""
+
+    try:
+        outcome = await repair.repair(payload)
+    except AppError as exc:
+        logger.warning("分镜修复失败（user=%s）：%s", user.id, exc)
+        raise _http_error(exc) from exc
+
+    logger.info(
+        "分镜修复完成：user=%s, %d 镜, mode=%s, llm=%d, %d→%d 分",
+        user.id,
+        len(outcome.shots),
+        outcome.mode,
+        outcome.llm_calls,
+        outcome.before.get("score"),
+        outcome.after.get("score"),
+    )
+    return RepairResponse(
+        shots=outcome.shots,
+        before=_audit_payload(outcome.before),
+        after=_audit_payload(outcome.after),
+        rounds=outcome.rounds,
+        llm_calls=outcome.llm_calls,
+        mode=outcome.mode,
+        applied=[RepairApplied(**item) for item in outcome.applied],
+        note=outcome.note,
+    )
 
 
 # --------------------------------------------------------------------------- #

@@ -64,6 +64,9 @@ class Shot(BaseModel):
     platform_prompts: dict[str, str] = Field(default_factory=dict)
     # G2：生成平台版时用的是哪一版标准提示词，用来判断是否已过期。
     platform_source: str = ""
+    # H1：负向提示词。由 negative_prompt 按镜头事实确定性拼装，不接受模型自由发挥，
+    # 所以 normalize_shot 不会从模型输出里读这个字段。
+    negativePrompt: str = ""
 
 
 ModelName = Literal["即梦 Jimeng", "可灵 Kling", "Runway Gen-3"]
@@ -129,9 +132,35 @@ class ShotPlan(BaseModel):
     shots: list[PlannedShot] = Field(min_length=1, max_length=MAX_SHOTS)
 
 
+class AuditIssueOut(BaseModel):
+    """体检问题。字段与 backend/audit.py 的 Issue.to_dict() 对齐。"""
+
+    code: str
+    severity: Literal["error", "warning", "info"]
+    severity_label: str = ""
+    message: str
+    hint: str = ""
+    fix: Literal["auto", "llm", "none"] = "none"
+    fix_label: str = ""
+    shot_id: int | None = None
+
+
+class QualitySummary(BaseModel):
+    """计划阶段的体检摘要：只给结论和条数，完整问题走 /audit。"""
+
+    score: int = 100
+    blocked: bool = False
+    errors: int = 0
+    warnings: int = 0
+    infos: int = 0
+    issues: list[AuditIssueOut] = Field(default_factory=list)
+
+
 class PlanResponse(BaseModel):
     status: Literal["ok"] = "ok"
     plan: ShotPlan
+    # H2：计划一生成就能看到「哪几镜有问题」，不用等展开完再体检。
+    quality: QualitySummary | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -233,6 +262,76 @@ class RefineRequest(BaseModel):
 class RefineResponse(BaseModel):
     status: Literal["ok"] = "ok"
     shot: Shot
+
+
+# --------------------------------------------------------------------------- #
+# H1–H4：体检 / 连续性账本 / 自动修复
+# --------------------------------------------------------------------------- #
+
+
+class AuditRequest(BaseModel):
+    shots: list[Shot] = Field(min_length=1, max_length=MAX_SHOTS)
+    anchors: list[str] = Field(default_factory=list, max_length=12)
+    character_anchors: list[CharacterAnchorIn] = Field(default_factory=list, max_length=8)
+    platform: ModelName = "即梦 Jimeng"
+
+
+class AuditResponse(BaseModel):
+    status: Literal["ok"] = "ok"
+    score: int = 100
+    blocked: bool = False
+    errors: int = 0
+    warnings: int = 0
+    infos: int = 0
+    issues: list[AuditIssueOut] = Field(default_factory=list)
+    severity_labels: dict[str, str] = Field(default_factory=dict)
+    fix_labels: dict[str, str] = Field(default_factory=dict)
+
+
+class CharacterRef(BaseModel):
+    id: int
+    name: str = ""
+
+
+class ContinuityRequest(BaseModel):
+    shots: list[Shot] = Field(min_length=1, max_length=MAX_SHOTS)
+    #: 角色 id → 名字。前端直接把自己已经加载的资产列表传上来，后端不去反查。
+    characters: list[CharacterRef] = Field(default_factory=list, max_length=24)
+
+
+class ContinuityResponse(BaseModel):
+    status: Literal["ok"] = "ok"
+    schema_version: str = "recut.continuity/1"
+    ledger: dict = Field(default_factory=dict)
+    markdown: str = ""
+
+
+class RepairRequest(BaseModel):
+    shots: list[Shot] = Field(min_length=1, max_length=MAX_SHOTS)
+    style: str = "燃向踩点"
+    anchors: list[str] = Field(default_factory=list, max_length=12)
+    character_anchors: list[CharacterAnchorIn] = Field(default_factory=list, max_length=8)
+    model: ModelName = "即梦 Jimeng"
+    #: auto 只做确定性补齐；llm 只做重写；both 先补再重写。
+    strategy: Literal["auto", "llm", "both"] = "both"
+    rounds: int = Field(default=2, ge=1, le=3)
+
+
+class RepairApplied(BaseModel):
+    shot_id: int
+    actions: list[str] = Field(default_factory=list)
+
+
+class RepairResponse(BaseModel):
+    status: Literal["ok"] = "ok"
+    shots: list[Shot] = Field(default_factory=list)
+    before: AuditResponse = Field(default_factory=AuditResponse)
+    after: AuditResponse = Field(default_factory=AuditResponse)
+    rounds: int = 0
+    llm_calls: int = 0
+    mode: Literal["auto_only", "llm", "mixed"] = "auto_only"
+    applied: list[RepairApplied] = Field(default_factory=list)
+    note: str = ""
 
 
 # --------------------------------------------------------------------------- #

@@ -23,6 +23,8 @@ export type Shot = {
   platform_prompts?: Record<string, string>
   /** G2：生成平台版时用的标准提示词，用来判断是否过期。 */
   platform_source?: string
+  /** H 组：负向提示词。生成/微调/修复时由后端按镜头条件补全；老数据没有这个字段。 */
+  negativePrompt?: string
 }
 
 /** G3：结构体检结果（后端 prompt_lint）。 */
@@ -31,6 +33,88 @@ export type PromptLint = {
   chars: number
   limit: number
   over_limit: boolean
+}
+
+/** H2：体检问题的严重度与修复方式，与后端 audit.py 对齐。 */
+export type AuditSeverity = 'error' | 'warning' | 'info'
+export type AuditFix = 'auto' | 'llm' | 'none'
+
+export type AuditIssue = {
+  code: string
+  severity: AuditSeverity
+  severity_label: string
+  message: string
+  hint: string
+  fix: AuditFix
+  fix_label: string
+  shot_id: number | null
+}
+
+/** H2：整片体检结果。 */
+export type AuditReport = {
+  status: string
+  score: number
+  blocked: boolean
+  errors: number
+  warnings: number
+  infos: number
+  issues: AuditIssue[]
+  severity_labels: Record<string, string>
+  fix_labels: Record<string, string>
+}
+
+/** H5：自动修复改了哪几镜、走的是哪条路。 */
+export type RepairApplied = { shot_id: number; actions: string[] }
+
+export type RepairResult = {
+  status: string
+  shots: Shot[]
+  before: AuditReport
+  after: AuditReport
+  rounds: number
+  llm_calls: number
+  mode: 'auto_only' | 'llm' | 'mixed'
+  applied: RepairApplied[]
+  note: string
+}
+
+/** H4：连续性账本里的一条冲突。 */
+export type ContinuityConflict = {
+  code: string
+  severity: AuditSeverity
+  message: string
+  hint: string
+  shot_ids: number[]
+}
+
+export type ContinuityEntry = {
+  shot_id: number
+  scene: string
+  scene_label: string
+  palette: string
+  scale: string
+  move: string
+  duration: string
+  edit: string
+  reference_image_id: number | null
+  characters: { id: number; name: string }[]
+}
+
+export type ContinuityLedger = {
+  schema: string
+  entries: ContinuityEntry[]
+  tracks: {
+    scenes: { value: string; label?: string; from: number; to: number; shots: number[] }[]
+    palettes: { value: string; from: number; to: number; shots: number[] }[]
+    characters: { id: number; name: string; shots: number[] }[]
+  }
+  conflicts: ContinuityConflict[]
+  summary: {
+    shots: number
+    scenes: string[]
+    characters: number
+    conflicts: { error: number; warning: number; info: number }
+  }
 }
 
 /** 平台 key → 界面名。与后端 prompt_builder.PLATFORM_PROFILES 对齐。 */

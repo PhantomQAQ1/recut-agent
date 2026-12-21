@@ -6,6 +6,7 @@
 import { computed, ref } from 'vue'
 import {
   AlertTriangle,
+  Ban,
   ChevronDown,
   ChevronUp,
   Copy,
@@ -144,6 +145,18 @@ function submitRefine() {
   const instruction = props.shot.edit.trim()
   if (!instruction || props.refining) return
   emit('refine', { shot: props.shot, instruction })
+}
+
+/** H1：负向词单独成块，避免和正向提示词一起被复制走。 */
+async function copyNegative() {
+  const text = props.shot.negativePrompt ?? ''
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    emit('copied', '负向提示词已复制')
+  } catch {
+    emit('copied', '复制失败，请检查浏览器剪贴板权限')
+  }
 }
 </script>
 
@@ -332,6 +345,14 @@ function submitRefine() {
       </div>
     </div>
 
+    <div v-if="shot.negativePrompt" class="negative-block">
+      <div class="negative-head">
+        <span><Ban :size="11" /> NEGATIVE · 负向提示词</span>
+        <button type="button" @click="copyNegative"><Copy :size="11" />复制</button>
+      </div>
+      <p class="negative-text">{{ shot.negativePrompt }}</p>
+    </div>
+
     <SemanticCheckPanel :key="shot.id" :prompt="shot.prompt" :runway-prompt="shot.runwayPrompt" />
 
     <div class="tweak-row">
@@ -348,3 +369,44 @@ function submitRefine() {
     </div>
   </article>
 </template>
+
+<style scoped>
+.negative-block {
+  margin: 0 0 10px;
+  padding: 7px 9px;
+  border: 1px dashed #4b2a30;
+  border-radius: 6px;
+  background: #140b0d;
+}
+.negative-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 9px;
+  color: #c084a0;
+  letter-spacing: 0.04em;
+}
+.negative-head span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.negative-head button {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 1px solid #4b2a30;
+  border-radius: 4px;
+  background: #1c1013;
+  color: #d8a7b6;
+  font-size: 9px;
+  padding: 1px 5px;
+}
+.negative-text {
+  margin: 5px 0 0;
+  font-size: 10px;
+  line-height: 1.5;
+  color: #b9a3ab;
+  word-break: break-word;
+}
+</style>

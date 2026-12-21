@@ -11,6 +11,7 @@ import type { RelationCanvasModel, RelationFocusRequest, RelationImage, Relation
 import { syncShotNodes } from './lib/canvasSync'
 import StoryboardStrip from './components/StoryboardStrip.vue'
 import PlanPanel from './components/PlanPanel.vue'
+import AuditPanel from './components/AuditPanel.vue'
 import RefineDialog from './components/RefineDialog.vue'
 import ExportDialog from './components/ExportDialog.vue'
 import CharacterPicker from './components/CharacterPicker.vue'
@@ -19,7 +20,14 @@ import { useAuth } from './composables/useAuth'
 import { useHistory } from './composables/useHistory'
 import { anchorTokens, checkDrift, mergeAnchors, structuredAnchors } from './lib/consistency'
 import { downloadBlob, downloadText, safeFilename, toCsv, toMarkdown } from './lib/export'
-import type { PromptLint, Shot, ShotPlan } from './lib/types'
+import type {
+  AuditReport,
+  ContinuityLedger,
+  PromptLint,
+  RepairResult,
+  Shot,
+  ShotPlan,
+} from './lib/types'
 import {
   useAssets,
   type Character,
@@ -276,6 +284,97 @@ async function refreshLint() {
 }
 
 watch(shots, scheduleLint, { deep: true })
+
+// ---- H 组：整片体检 + 连续性账本 + 自动修复 -------------------------------
+const auditReport = ref<AuditReport | null>(null)
+const auditLedger = ref<ContinuityLedger | null>(null)
+const auditMarkdown = ref('')
+const auditBusy = ref(false)
+const repairing = ref(false)
+const repairNote = ref('')
+let auditTimer: number | undefined
+
+/** 体检和账本都是纯规则计算，一起请求：拆成两次串行只会让面板闪两下。 */
+function scheduleAudit() {
+  window.clearTimeout(auditTimer)
+  auditTimer = window.setTimeout(() => void refreshAudit(), 1100)
+}
+
+function auditPayload() {
+  return {
+    shots: shots.value,
+    anchors: projectAnchors.value,
+    character_anchors: projectCharacterAnchors.value,
+  }
+}
+
+async function refreshAudit() {
+  if (!shots.value.length || !isAuthenticated.value) {
+    auditReport.value = null
+    auditLedger.value = null
+    auditMarkdown.value = ''
+    return
+  }
+  auditBusy.value = true
+  try {
+    const [report, continuity] = await Promise.all([
+      api.post<AuditReport>('/api/v1/storyboard/audit', { ...auditPayload(), platform: model.value }),
+      api.post<{ ledger: ContinuityLedger; markdown: string }>('/api/v1/storyboard/continuity', auditPayload()),
+    ])
+    auditReport.value = report
+    auditLedger.value = continuity.ledger ?? null
+    auditMarkdown.value = continuity.markdown ?? ''
+  } catch {
+    /* 体检失败不影响编辑，保留上一次结果 */
+  } finally {
+    auditBusy.value = false
+  }
+}
+
+async function runRepair(strategy: 'auto' | 'both') {
+  if (repairing.value || !shots.value.length || !isAuthenticated.value) return
+  repairing.value = true
+  repairNote.value = ''
+  try {
+    const result = await api.post<RepairResult>('/api/v1/storyboard/repair', {
+      ...auditPayload(),
+      style: style.value,
+      model: model.value,
+      strategy,
+    })
+    shots.value = result.shots
+    const touched = result.applied.filter((item) => item.actions.length).length
+    const modeLabel =
+      result.mode === 'auto_only' ? '仅规则修复' : result.mode === 'llm' ? '仅模型重写' : '规则 + 模型'
+    repairNote.value = `改动了 ${touched} 镜（${modeLabel}）${result.note ? ` · ${result.note}` : ''}`
+    notify(`修复完成：${touched} 镜有改动`)
+    await Promise.all([refreshLint(), refreshAudit()])
+  } catch (error) {
+    notify(error instanceof ApiError ? error.message : '修复失败，请稍后重试')
+  } finally {
+    repairing.value = false
+  }
+}
+
+/** 从体检结论跳回具体那一镜：先切回工作台，再等一帧滚动。 */
+function locateAuditShot(shotId: number) {
+  const index = shots.value.findIndex((shot) => shot.id === shotId)
+  if (index < 0) return
+  if (workspaceMode.value !== 'board') workspaceMode.value = 'board'
+  void nextTick(() => scrollToShot(index))
+}
+
+async function copyText(text: string) {
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    notify('已复制到剪贴板')
+  } catch {
+    notify('复制失败，请检查浏览器剪贴板权限')
+  }
+}
+
+watch(shots, scheduleAudit, { deep: true })
 
 function acceptFile(file?: File) { if (!file) return; selectedFile.value = file; notify(`已选择素材：${file.name}`) }function onFileChange(event: Event) { acceptFile((event.target as HTMLInputElement).files?.[0]) }
 function onDrop(event: DragEvent) { acceptFile(event.dataTransfer?.files?.[0]) }
@@ -1402,6 +1501,19 @@ onBeforeUnmount(() => {
   <template v-else>
     <RelationCanvas v-if="workspaceMode === 'canvas'" :key="projectId ?? 'none'" :model-value="canvasModel" :characters="assetCharacters" :shots="shots" :active-shot-id="activeShotIndex != null ? shots[activeShotIndex]?.id ?? null : null" :focus="canvasFocus" @update:model-value="updateCanvas" @viewport-change="updateViewport" @edit-shot="openCanvasShot" @select-image="chooseCanvasImage" @activate-shot="onCanvasActivate" @back-to-board="backToBoard" />
     <template v-else>
+    <AuditPanel
+      v-if="shots.length"
+      :report="auditReport"
+      :ledger="auditLedger"
+      :markdown="auditMarkdown"
+      :busy="auditBusy"
+      :repairing="repairing"
+      :repair-note="repairNote"
+      @refresh="refreshAudit"
+      @repair="runRepair"
+      @locate="locateAuditShot"
+      @copy="copyText"
+    />
     <ShotBoard :shots="shots" :model="model" :anchors="projectAnchors" :view-mode="viewMode" :active-index="activeShotIndex" :refining-id="refiningId" :characters="assetCharacters" :lint-map="lintByShot" :lint-labels="lintLabels" @copy="copyPrompt" @copied="notify" @refine="refineShot" @upload="requestUpload" @remove-reference="removeReference" @remove="removeShot" @bind="openBinding" @inject-missing="injectMissing" @move="moveShot" @add="addShot" @locate="locateShotInCanvas" />
     <StoryboardStrip :shots="shots" :active-index="activeShotIndex" @select="scrollToShot" />
     </template>

@@ -1,5 +1,6 @@
 """上传与迁移共享的图片验证回归测试。"""
 import base64
+import errno
 import io
 import hashlib
 
@@ -48,6 +49,22 @@ def test_publish_is_atomic_and_checks_existing(tmp_path, monkeypatch):
     assert path.read_bytes() == b"corrupt"
     path.unlink()
     assert uploads.publish_image(data, "image/png") == (path, True)
+    assert not list(tmp_path.glob(".upload-*"))
+
+
+def test_publish_when_hardlinks_unsupported(tmp_path, monkeypatch):
+    monkeypatch.setattr(uploads, "upload_root", lambda: tmp_path)
+    def unsupported(*args):
+        raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+    monkeypatch.setattr(uploads.os, "link", unsupported)
+    data = make_image()
+    path, created = uploads.publish_image(data, "image/png")
+    assert created and path.read_bytes() == data
+    assert uploads.publish_image(data, "image/png") == (path, False)
+    path.write_bytes(b"corrupt")
+    with pytest.raises(ValueError):
+        uploads.publish_image(data, "image/png")
+    assert path.read_bytes() == b"corrupt"
     assert not list(tmp_path.glob(".upload-*"))
 
 

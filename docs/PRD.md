@@ -160,6 +160,10 @@ ReCut Agent 站在这三者之间：**输出结构化、跨模型、可校验的
 | FR-5.9 | 镜头级角色绑定 | ✅ | 从资产库选角色，绑定后一致性检查、可一键注入锚点 |
 | FR-5.10 | 网格 / 列表视图 | ✅ | 工具条切换 |
 | FR-5.11 | 缩略导航 | ✅ | 顶部镜头序列，点击跳转 |
+| FR-5.12 | 整片体检 | ✅ | 17 条规则打分（`backend/audit.py`），问题定位到镜号与字段，规则清单走 `/storyboard/rules` 下发 |
+| FR-5.13 | 负向提示词 | ✅ | 生成 / 单镜展开 / 修复时按镜头条件自动拼装中英负向词，卡片可单独复制（`backend/negative_prompt.py`） |
+| FR-5.14 | 连续性账本 | ✅ | 场景 / 调色 / 角色出场轨 + 5 类冲突检测，可导出 Markdown 镜头表（`backend/continuity.py`） |
+| FR-5.15 | 一键修复 | ✅ | `auto` 只做确定性修复、`both` 再交给模型定向重写；不增删镜头、不改镜号，每轮最多重写 4 镜 |
 
 ### 4.6 资产中心（角色 / 标签）
 
@@ -283,6 +287,10 @@ SQLite 单文件 `backend/recut.db`，WAL 模式，标准库 `sqlite3` 直连（
 | POST | `/refine` | 单镜微调 | 需 `LLM_API_KEY` |
 | POST | `/reverse` | 视频/图片逆向解析 | 需 `VISION_API_KEY` |
 | POST | `/generate` | 一次性生成全部分镜 | 需 `LLM_API_KEY`（前端未用） |
+| GET | `/rules` | 体检规则清单（供前端图例） | 纯本地 |
+| POST | `/audit` | 整片体检打分 | 纯本地 |
+| POST | `/continuity` | 连续性账本 + Markdown | 纯本地 |
+| POST | `/repair` | 一键修复（`auto` / `llm` / `both`） | `auto` 纯本地；`llm`/`both` 需 `LLM_API_KEY` |
 
 ### 健康检查
 

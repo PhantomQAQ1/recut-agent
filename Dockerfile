@@ -37,6 +37,11 @@ COPY --from=frontend /build/dist ./frontend/dist
 
 WORKDIR /app/backend
 
+# ModelScope 将 /mnt/workspace 作为持久卷；数据库与用户图片必须写入此目录。
+# 本地 docker-compose 会覆盖为 /data 下的路径，并挂载 ./data。
+ENV APP_DB_URL=sqlite:////mnt/workspace/data/recut.db \
+    APP_UPLOAD_DIR=/mnt/workspace/uploads
+
 # 创空间固定使用 7860；PORT 可覆盖，方便本机跑别的端口
 ENV PORT=7860
 # 创空间的公开来源由部署侧显式指定，其他域名通过同名环境变量覆盖。

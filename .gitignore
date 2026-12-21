@@ -29,3 +29,19 @@ _dsh_acl_recovery/
 /reverse-storyboard-mcp/pip-*/
 /reverse-storyboard-mcp/.storyboard-data/
 /reverse-storyboard-mcp/*.egg-info/
+
+# 沙盒与测试留下的临时目录 / 探针产物
+.acl-recovery/
+acl-recovery/
+.pytest-isolated-*/
+.review-temp-*/
+pytest-of-*/
+recut-test-db-*/
+frontend/test-results*/
+docs/_build/
+probe-root.txt
+backend/_probe_db.py
+
+# 海报生成的中间截图
+poster/.chrome-profile/
+poster/_*.png

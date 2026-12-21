@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import os
@@ -114,6 +115,16 @@ def publish_image(data: bytes, mime: str) -> tuple[Path, bool]:
         except FileExistsError:
             check_existing()
             return path, False
+        except OSError as exc:
+            if exc.errno not in (errno.EOPNOTSUPP, errno.ENOSYS):
+                raise
+            # All publishers hold the same SQLite write lock. Under that lock,
+            # recheck the destination before the atomic same-directory rename.
+            if path.exists() or path.is_symlink():
+                check_existing()
+                return path, False
+            os.replace(name, path)
+            name = None
         return path, True
     finally:
         if name is not None:

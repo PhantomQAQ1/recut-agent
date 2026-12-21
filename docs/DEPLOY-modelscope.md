@@ -111,15 +111,15 @@ https://studio-<user>-<repo>.api-inference.modelscope.net/api/health
 
 ## 3. 环境变量（关键）
 
-在创空间 **设置 → 环境变量** 里添加，**保存后必须重启空间**才生效。
-
-### 必填
+本项目 Docker 镜像默认将数据库和上传目录指向 `/mnt/workspace` 持久卷，因此正常情况下只需配置 cookie 与模型密钥。若覆盖这两个变量，必须仍指向持久卷内的目录；否则重启或重新部署可能丢失数据。
 
 | 变量 | 值 | 作用 |
 |---|---|---|
-| `APP_DB_URL` | `sqlite:////mnt/workspace/data/recut.db` | **注意四个斜杠**：`sqlite:///` + 绝对路径 `/mnt/...`。指向持久卷，否则重启即清库 |
-| `APP_UPLOAD_DIR` | `/mnt/workspace/uploads` | 参考首帧图片，同样必须放持久卷 |
+| `APP_DB_URL` | 默认 `sqlite:////mnt/workspace/data/recut.db` | SQLite 数据库路径；绝对路径写法中的四个斜杠不可少 |
+| `APP_UPLOAD_DIR` | 默认 `/mnt/workspace/uploads` | 参考首帧图片目录 |
 | `APP_COOKIE_SECURE` | `true` | 创空间是 HTTPS，cookie 必须带 Secure 才会被浏览器发送 |
+
+首次启动后打开 `/api/bootstrap`，确认 `persistent: true` 且 `db_path`、`upload_dir` 都在 `/mnt/workspace` 下。若不是，先修正配置再写入真实用户数据。
 
 ### 第一个管理员：两种方式，任选其一
 
@@ -237,7 +237,7 @@ https://<你的空间域名>/api/bootstrap
 INFO [recut] 已创建初始管理员 you@example.com，请登录后立即修改密码
 ```
 
-> 注意：如果没配 `APP_DB_URL` 指向 `/mnt/workspace`，每次重启数据库都会重建，
+> 注意：如果 `APP_DB_URL` 没指向 `/mnt/workspace`，每次重启数据库都会重建，
 > 初始化入口会**重新出现**——看起来能用，但上次的数据都会消失。
 
 ---
